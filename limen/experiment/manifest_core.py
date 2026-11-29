@@ -49,6 +49,8 @@ from limen.scalers.registry import SCALER_REGISTRY
 logger = logging.getLogger(__name__)
 
 _TManifest = TypeVar('_TManifest', bound='Manifest')
+# A Filang choice such as {4h | 12h} is part of a question's text, not a parameter field.
+_FILANG_CHOICE = re.compile(r'(?<!\{)\{[^{}]*\|[^{}]*\}(?!\})')
 
 ParamValue = Any | Callable[[dict[str, Any]], Any]
 PipelineStep = tuple[Callable[..., pl.DataFrame], dict[str, ParamValue]]
@@ -1350,7 +1352,7 @@ def _resolve_params(params: dict[str, Any], round_params: dict[str, Any]) -> dic
                     resolved[key] = round_params[m.group(1)]
                 else:
                     # template string like "roc_{roc_period}" — format produces a string
-                    resolved[key] = value.format(**round_params)
+                    resolved[key] = _FILANG_CHOICE.sub(r'{\g<0>}', value).format(**round_params)
             else:
                 resolved[key] = value
         else:

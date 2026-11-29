@@ -15,9 +15,6 @@ PRICE_COLUMNS = ('open', 'high', 'low', 'close', 'volume')
 # The counters Filang's dimensions are read from, under Limen's kline names. USDT traded is liquidity_sum,
 # taker-buy USDT is the part of it the buyer-maker side did not trade, and trades is no_of_trades.
 COUNTER_COLUMNS = ('liquidity_sum', 'maker_liquidity', 'no_of_trades')
-# Filang asks for an event in `find`. This relation holds at every recorded close, so a condition can be
-# asked on its own.
-_EVERY_CLOSE = 'candle_relation(price(high), is: at_or_above, right: price(low))'
 _KEEP = 6
 _KEEP_ANSWERS = 32
 
@@ -27,13 +24,22 @@ class _Result(TypedDict):
     unknown: dict[str, list[int]]
 
 
-class _Study(TypedDict):
-    results: list[_Result]
+class _Row(TypedDict):
+    t: int
+    where: list[bool | None]
+
+
+class _Rows(TypedDict):
+    rows: list[_Row]
+    next: int | None
 
 
 class _Engine(Protocol):
     def load_csv(self, csv: str, interval_ms: int) -> None: ...
-    def study(self, query: str) -> _Study: ...
+    def check(self, query: str) -> dict[str, int]: ...
+    def describe_study(self, query: str) -> dict[str, dict[str, object]]: ...
+    def study(self, query: str, *, candidate: int) -> dict[str, list[_Result]]: ...
+    def study_rows(self, query: str, *, candidate: int, start: int, limit: int) -> _Rows: ...
     def close(self) -> None: ...
 
 
@@ -45,8 +51,7 @@ class _Recording:
         super().__init__()
         backend = require_optional('filang_engine', 'filang', 'filang')
         self._error = cast(type[Exception], backend.FilangError)
-        minutes = interval_seconds // 60
-        self._bar = f'{minutes // 60}h' if minutes % 60 == 0 else f'{minutes}m'
+        self.bar = f'{interval_seconds // 3600}h' if interval_seconds % 3600 == 0 else f'{interval_seconds // 60}m'
         opens = frame['datetime'].dt.epoch('ms').to_numpy().astype(np.int64)
         self._row: dict[int, int] = {int(opens[row]) + interval_seconds * 1000: row for row in range(opens.shape[0])}
         self._answers: dict[str, Answers] = {}
@@ -60,25 +65,39 @@ class _Recording:
         except KeyError as error:
             raise RuntimeError('filang_pattern received an answer for a close that is not in the data') from error
 
-    def ask(self, part: str, condition: bool) -> Answers:
-        key = ('where ' if condition else 'find ') + part
+    def answer(self, question: str, candidate: int) -> Answers:
+        key = f'{candidate}\n{question}'
         if key not in self._answers:
-            head = f'on BTCUSDT {self._bar}\n'
-            query = head + (f'find {_EVERY_CLOSE}\nwhere {part}' if condition else f'find {part}')
             try:
-                results = self.engine.study(query)['results']
+                plan = self.engine.describe_study(question)['ast']
+                if plan['group'] is not None or plan['measures']:
+                    raise ValueError('filang_pattern takes no `group by` or `measure`: it answers where a question holds')
+                candidates = self.engine.check(question)['candidates']
+                if candidate >= candidates:
+                    raise ValueError(f'candidate {candidate} is not one of the {candidates} candidates of the question')
+                result = self.engine.study(question, candidate=candidate)['results'][0]
+                undecided = self._undecided(question, candidate, result['unknown'])
             except self._error as error:
-                raise ValueError(f'definition is not a pattern Filang can answer here: {part}: {error}') from error
-            if len(results) != 1:
-                raise ValueError(f'definition must be one pattern; this part is {len(results)}: {part}')
+                raise ValueError(f'filang_pattern question is not one Filang can answer here: {error}') from error
             answer = np.zeros(len(self._row), dtype=np.int8)
-            for closes in results[0]['unknown'].values():
-                answer[self._rows(closes)] = -1
-            answer[self._rows(results[0]['anchors'])] = 1
+            answer[self._rows(undecided)] = -1
+            answer[self._rows(result['anchors'])] = 1
             while len(self._answers) >= _KEEP_ANSWERS:
                 _ = self._answers.pop(next(iter(self._answers)))
             self._answers[key] = answer
         return self._answers[key]
+
+    def _undecided(self, question: str, candidate: int, unknown: dict[str, list[int]]) -> list[int]:
+        # Strong Kleene: a close is undecided where the event or the conditions are unknown and neither is false.
+        # Filang names the closes with an unknown event inside a true context, and lists every close where the
+        # event holds with each condition's answer, null where it is unknown.
+        closes = set(unknown['detectorWithinContext']) | (set(unknown['event']) & set(unknown['eligibility']))
+        start = 0 if unknown['eligibility'] else None
+        while start is not None:
+            page = self.engine.study_rows(question, candidate=candidate, start=start, limit=4096)
+            closes.update(row['t'] for row in page['rows'] if False not in row['where'] and None in row['where'])
+            start = page['next']
+        return sorted(closes)
 
 
 _RECORDINGS: dict[str, _Recording] = {}
@@ -86,7 +105,6 @@ _RECORDINGS: dict[str, _Recording] = {}
 
 def _csv(frame: pl.DataFrame, opens: npt.NDArray[np.int64]) -> str:
     prices = [frame[name].to_numpy().astype(np.float64) for name in PRICE_COLUMNS]
-    lines: list[str]
     if not all(name in frame.columns for name in COUNTER_COLUMNS):
         lines = ['open_ms,open,high,low,close,volume']
         lines += [_bar(opens, prices, i) for i in range(frame.height)]
@@ -112,9 +130,7 @@ def _bar(opens: npt.NDArray[np.int64], prices: list[npt.NDArray[np.float64]], ro
 
 def _recording(frame: pl.DataFrame, interval_seconds: int) -> _Recording:
     columns = ('datetime', *PRICE_COLUMNS, *(name for name in COUNTER_COLUMNS if name in frame.columns))
-    digest = hashlib.blake2b(digest_size=16)
-    for name in columns:
-        digest.update(frame[name].to_numpy().tobytes())
+    digest = hashlib.blake2b(b''.join(frame[name].to_numpy().tobytes() for name in columns), digest_size=16)
     key = f'{digest.hexdigest()}:{interval_seconds}'
     if key not in _RECORDINGS:
         while len(_RECORDINGS) >= _KEEP:
@@ -123,28 +139,21 @@ def _recording(frame: pl.DataFrame, interval_seconds: int) -> _Recording:
     return _RECORDINGS[key]
 
 
-def pattern_answers(frame: pl.DataFrame, definition: str, interval_seconds: int) -> Answers:
+def pattern_answers(frame: pl.DataFrame, definition: str, interval_seconds: int, candidate: int = 0) -> Answers:
 
     '''
-    Compute one Filang pattern's answer at every row: 1 true, 0 false, -1 unknown.
+    Compute one Filang question's answer at every row: 1 true, 0 false, -1 unknown.
 
     Args:
         frame (pl.DataFrame): Klines dataset with 'datetime' and the price columns, and the counter columns when present
-        definition (str): Filang pattern: an event, optionally followed by `where <condition>` clauses
+        definition (str): Filang question as Query writes it, or only what follows its `find`
         interval_seconds (int): Bar length of the dataset in seconds
+        candidate (int): Index of the candidate to answer when the question has choices
 
     Returns:
         npt.NDArray[np.int8]: One answer per row of the frame
     '''
 
     recording = _recording(frame, interval_seconds)
-    event, *conditions = re.split(r'\s+where\s+', definition.strip())
-    answer = recording.ask(event, condition=False)
-    for condition in conditions:
-        part = recording.ask(condition, condition=True)
-        # A query joins its parts: false if any is false, otherwise unknown if any is unknown, otherwise true.
-        joined = np.ones(answer.shape[0], dtype=np.int8)
-        joined[(answer == -1) | (part == -1)] = -1
-        joined[(answer == 0) | (part == 0)] = 0
-        answer = joined
-    return answer
+    text = definition.strip()
+    return recording.answer(text if re.match(r'on\s', text) else f'on BTCUSDT {recording.bar}\nfind {text}', candidate)
