@@ -12,7 +12,7 @@ import requests
 DATASET = 'vaquum/market_calendar'
 # The published revision Limen reads. A newer calendar reaches Limen by a change to this line.
 REVISION = 'cc90c8b89917dd195af22e9da72f4d2e72e43b05'
-TABLE = f'vaquum.market_calendar.{REVISION[:16]}'
+TABLE = f'vaquum.market_calendar.{REVISION}'
 _ZONE = ZoneInfo('America/New_York')
 _WEEKDAYS = ('mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun')
 _DAY_MS = 86_400_000
