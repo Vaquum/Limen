@@ -316,7 +316,7 @@ This family builds volatility-conditioned targets, stops, and regime weights, pl
 
 ## Candle patterns from Filang
 
-`filang_pattern` brings a candle pattern written in Filang into a dataset. The pattern is answered by the Filang engine from the optional `filang` package, the same engine that answers it in Vaquum's Query and Composer tools, so a shape drawn or asked there can be used here unchanged. Add it more than once under different prefixes to carry several patterns side by side, such as an entry and the pattern an exit rule reads.
+`filang_pattern` brings a question written in Filang into a dataset. The question is answered by the Filang engine from the optional `filang` package, the same engine that answers it in Vaquum's Query and Composer tools, so a question asked there, choices included, can be used here unchanged. Add it more than once under different prefixes to carry several patterns side by side, such as an entry and the pattern an exit rule reads.
 
 OHLC prices must be exactly representable with two decimal places; other values raise `ValueError`.
 
@@ -324,7 +324,7 @@ Limen's locks pin the engine release Query and Composer run. A run's `metadata.j
 
 | Function | Adds by default | Notes |
 |---|---|---|
-| `filang_pattern` | `filang_event`, `filang_unknown`, `filang_position` | Where the pattern holds at each close, where Filang cannot decide, and a position held for `hold_bars` rows from each match. |
+| `filang_pattern` | `filang_event`, `filang_unknown`, `filang_position` | Where the question holds at each close, where Filang cannot decide, and a position held for `hold_bars` rows from each match. |
 
 ## Choosing between indicators and features
 
@@ -958,18 +958,28 @@ Compute feature aliases with null filling for dynamic and regime features.
 
 <!-- reference: api-limen-features-filang-pattern source=limen/features/filang_pattern.py region=signature:filang_pattern role=signature -->
 ```python
-def filang_pattern(data: pl.DataFrame | pl.LazyFrame, definition: str, hold_bars: int=1, interval_seconds: int=900, prefix: str='filang') -> pl.DataFrame | pl.LazyFrame:
+def filang_pattern(data: pl.DataFrame | pl.LazyFrame, definition: str, candidate: int=0, hold_bars: int=1, interval_seconds: int=900, prefix: str='filang') -> pl.DataFrame | pl.LazyFrame:
     ...
 ```
 
-Compute where a Filang candle pattern holds, with a fixed-length position after each match.
+Compute where a Filang question holds, with a fixed-length position after each match.
 
-The pattern is answered by the Filang engine from the optional `filang` package (`pip install vaquum-limen[filang]`); Limen holds no pattern logic of its own. A pattern is an event, optionally narrowed by conditions, such as `breach_reclaim(prior_low(over: 4h)) where candle_share(lower_wick, min: 40%)`. At a close where Filang cannot decide, for example with too little history, the event is 0 and the unknown column is 1. A pattern that reads volume, trades, delta, size or imbalance also needs the `liquidity_sum`, `maker_liquidity` and `no_of_trades` columns of the native spot klines. In a manifest, `{name}` inside the definition is filled from the round's parameters, so the numbers and choices of a pattern can be searched.
+The question is answered whole by the Filang engine from the optional `filang` package (`pip install vaquum-limen[filang]`); Limen holds no pattern logic of its own. Paste a question as Query writes it, with its `on` line, `let` bindings, `find` event and `where` conditions:
+
+```text
+on BTCUSDT 15m
+let over = {4h | 12h}
+find breach_reclaim(prior_low(over: over))
+where candle_share(lower_wick, min: {40% | 50%})
+```
+
+or only what follows its `find`, such as `breach_reclaim(prior_low(over: 4h)) where candle_share(lower_wick, min: 40%)`, which is asked on BTCUSDT at the dataset's bar size. The `on` line must name the dataset's bar size. Choices such as `{4h | 12h}` make one candidate per combination, the last choice varying fastest, and `candidate` picks one, so a search sweeps the choices by sweeping `candidate`. A manifest passes a choice through unchanged; a `{name}` field elsewhere in the question is filled from the round's parameters. `group by` and `measure` are refused: the feature answers where a question holds, and a search reads outcomes through `hold_bars` and the backtest. At a close where Filang cannot decide, for example with too little history, the event is 0 and the unknown column is 1; Filang decides each close with strong Kleene logic, so a false event or condition decides it false. A question that reads volume, trades, delta, size or imbalance also needs the `liquidity_sum`, `maker_liquidity` and `no_of_trades` columns of the native spot klines.
 
 | Argument | Contract |
 | --- | --- |
 | data (`pl.DataFrame \| pl.LazyFrame`) | Klines dataset with 'datetime', 'open', 'high', 'low', 'close' and 'volume' columns |
-| definition (`str`) | Filang pattern: an event, optionally followed by `where <condition>` clauses |
+| definition (`str`) | Filang question as Query writes it, or only what follows its `find` |
+| candidate (`int`) | Index of the candidate to answer when the question has choices |
 | hold_bars (`int`) | Number of rows a position is held from each matching close |
 | interval_seconds (`int`) | Bar length of the dataset in seconds, a whole number of minutes |
 | prefix (`str`) | Prefix of the three output column names |

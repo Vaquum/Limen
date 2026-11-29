@@ -10,6 +10,7 @@ from polars.testing import assert_frame_equal
 
 from limen import features
 from limen.features import _filang_engine
+from limen.experiment.manifest_core import _resolve_params
 from limen.features.filang_pattern import filang_pattern
 
 FIXTURE = Path(__file__).parent / 'fixtures/spot_15m_20250101_20250531.parquet'
@@ -42,9 +43,7 @@ def test_counts_match_the_answers_filang_publishes_for_these_bars(bars, definiti
     assert result.select(pl.col('^filang_.*$').null_count().sum()).row(0) == (0, 0, 0)
 
 
-# Questions in the words Query writes them. Query asks the engine the whole question at once: a close matches where
-# the event and every condition hold, and the engine names separately the closes where it could not decide the event
-# or the conditions.
+# Questions in the words Query writes them. Query asks the engine the whole question at once.
 QUERY = [
     ('exact_g1("g1:o:0,1,2,3,u")', ['candle_share(lower_wick, min: 50%)']),
     ('breach_reclaim(prior_low(over: 4h))', ['candle_share(lower_wick, min: 50%)', 'range_multiple(over: 4h, min: 1.5)']),
@@ -54,7 +53,11 @@ QUERY = [
     ('wick_rejection(body_max: 35%, wick_min: 45%)', ['near_level(prior_high(over: 24h), point: price(close), within: 1%)']),
     ('hammer', ['candle_relation(volume(), is: above, right: volume(bars_ago: 1))', 'dimension_multiple(trades, over: 4h, min: 2)']),
     ('candle_relation(price(close), is: above, right: price(high, bars_ago: 1))', ['held(quiet_range(width_max: 2.5%), for: 48h)']),
+    ('engulfing', ['range_multiple(over: 12h, min: 1.5)', 'candle_share(lower_wick, min: 20%)']),
 ]
+# A relation that holds at every recorded close, so a condition can be asked on its own.
+EVERY_CLOSE = 'candle_relation(price(high), is: at_or_above, right: price(low))'
+CHOICES = 'on BTCUSDT 15m\nlet over = {4h | 12h}\nfind engulfing\nwhere range_multiple(over: over, min: {1.5 | 2})'
 
 
 @pytest.fixture(scope='module')
@@ -70,24 +73,55 @@ def query(bars):
     with Engine() as engine:
         engine.load_csv('\n'.join(lines) + '\n', step)
 
-        def ask(find: str, wheres: list[str]) -> tuple[set[int], dict[str, set[int]]]:
-            result, = engine.study('on BTCUSDT 15m\nfind ' + find + ''.join('\nwhere ' + w for w in wheres))['results']
-            return {row[c] for c in result['anchors']}, {part: {row[c] for c in closes} for part, closes in result['unknown'].items()}
-        yield ask
+        def answer(question: str) -> np.ndarray:
+            # 1 where the question holds, -1 at the closes the engine names as undecided, 0 elsewhere.
+            result, = engine.study(question)['results']
+            out = np.zeros(len(row), dtype=np.int8)
+            for closes in result['unknown'].values():
+                out[[row[c] for c in closes]] = -1
+            out[[row[c] for c in result['anchors']]] = 1
+            return out
+        yield answer
 
 
 @pytest.mark.parametrize('find,wheres', QUERY)
-def test_matches_are_the_matches_query_finds_for_the_same_question(bars, query, find, wheres):
-    matches, undecided = query(find, wheres)
-    result = filang_pattern(bars, ' where '.join([find, *wheres]))
-    events = set(np.flatnonzero(result['filang_event'].to_numpy()).tolist())
-    unknown = set(np.flatnonzero(result['filang_unknown'].to_numpy()).tolist())
-    assert events == matches and matches
-    # Unknown only where the engine could not decide the event or a condition, and unknown wherever it could decide
-    # neither, or could not decide the event where the conditions hold.
-    assert unknown <= undecided['event'] | undecided['eligibility']
-    assert undecided['event'] & undecided['eligibility'] <= unknown
-    assert undecided['detectorWithinContext'] <= unknown
+def test_answers_are_the_question_asked_whole_and_its_parts_joined(bars, query, find, wheres):
+    question = 'on BTCUSDT 15m\nfind ' + find + ''.join('\nwhere ' + w for w in wheres)
+    result = filang_pattern(bars, question)
+    events = result['filang_event'].to_numpy()
+    np.testing.assert_array_equal(events, (query(question) == 1).astype(np.int8))
+    assert events.any()
+    # Asking the event and each condition on their own and joining them with strong Kleene logic gives the same
+    # answer at every close: false if any part is false, otherwise unknown if any part is unknown.
+    joined = query(f'on BTCUSDT 15m\nfind {find}')
+    for where in wheres:
+        part = query(f'on BTCUSDT 15m\nfind {EVERY_CLOSE}\nwhere {where}')
+        both = np.ones_like(joined)
+        both[(joined == -1) | (part == -1)] = -1
+        both[(joined == 0) | (part == 0)] = 0
+        joined = both
+    np.testing.assert_array_equal(events, (joined == 1).astype(np.int8))
+    np.testing.assert_array_equal(result['filang_unknown'].to_numpy(), (joined == -1).astype(np.int8))
+    assert_frame_equal(filang_pattern(bars, ' where '.join([find, *wheres])), result)
+
+
+def test_each_candidate_answers_its_choices_written_out(bars):
+    written = [('4h', '1.5'), ('4h', '2'), ('12h', '1.5'), ('12h', '2')]
+    counts = set()
+    for candidate, (over, least) in enumerate(written):
+        chosen = filang_pattern(bars, CHOICES, candidate=candidate)
+        assert_frame_equal(chosen, filang_pattern(bars, f'engulfing where range_multiple(over: {over}, min: {least})'))
+        counts.add(int(chosen['filang_event'].sum()))
+    assert len(counts) == len(written)
+    with pytest.raises(ValueError, match='candidate 4 is not one of the 4 candidates'):
+        filang_pattern(bars, CHOICES, candidate=4)
+
+
+def test_a_manifest_passes_filang_choices_through_and_fills_its_own_parameters():
+    template = {'definition': CHOICES.replace('min: {1.5 | 2}', 'min: {least}'), 'candidate': 'pick'}
+    resolved = _resolve_params(template, {'least': 1.5, 'pick': 1})
+    assert resolved == {'definition': CHOICES.replace('min: {1.5 | 2}', 'min: 1.5'), 'candidate': 1}
+    assert _resolve_params({'definition': 'find {{4h | 12h}} at {{least}}'}, {}) == {'definition': 'find {4h | 12h} at {least}'}
 
 
 def test_readings_of_the_counters_equal_plain_arithmetic_on_the_columns(bars):
@@ -162,35 +196,39 @@ def test_prices_that_would_be_rounded_are_rejected(bars, column):
         filang_pattern(prices, 'hammer()')
 
 
-def test_answer_cache_is_fifo_bounded_and_evicted_parts_are_recomputed(bars):
+def test_answer_cache_is_fifo_bounded_and_evicted_answers_are_recomputed(bars):
     recording = _filang_engine._Recording(bars.head(4), 900)
-    part = 'candle_relation(volume(), is: above, right: volume(bars_ago: 1))'
+    question = 'on BTCUSDT 15m\nfind candle_relation(volume(), is: above, right: volume(bars_ago: {1 | 2}))'
+    keep = _filang_engine._KEEP_ANSWERS
     try:
-        first = recording.ask(part, condition=False)
-        np.testing.assert_array_equal(recording.ask(part, condition=True), first)
+        first = recording.answer(question, 0)
+        assert recording.answer(question, 0) is first
+        _ = recording.answer(question, 1)
         assert len(recording._answers) == 2
-        assert recording.ask(part, condition=False) is first
-        for lag in range(2, _filang_engine._KEEP_ANSWERS + 1):
-            recording.ask(f'candle_relation(volume(), is: above, right: volume(bars_ago: {lag}))', condition=bool(lag % 2))
-            assert len(recording._answers) <= _filang_engine._KEEP_ANSWERS
-        assert len(recording._answers) == _filang_engine._KEEP_ANSWERS
-        assert f'find {part}' not in recording._answers
-        assert f'where {part}' in recording._answers
-        recomputed = recording.ask(part, condition=False)
+        for lag in range(3, keep + 2):
+            _ = recording.answer(f'on BTCUSDT 15m\nfind candle_relation(volume(), is: above, right: volume(bars_ago: {lag}))', 0)
+            assert len(recording._answers) <= keep
+        assert len(recording._answers) == keep
+        assert f'0\n{question}' not in recording._answers
+        assert f'1\n{question}' in recording._answers
+        recomputed = recording.answer(question, 0)
         assert recomputed is not first
         np.testing.assert_array_equal(recomputed, first)
-        assert len(recording._answers) == _filang_engine._KEEP_ANSWERS
-        assert f'where {part}' not in recording._answers
+        assert len(recording._answers) == keep
+        assert f'1\n{question}' not in recording._answers
     finally:
         recording.engine.close()
 
 
 @pytest.mark.parametrize('definition,message', [
     ('not_a_filang_event()', 'not_a_filang_event'),
-    ('hammer(', 'definition is not a pattern Filang can answer'),
-    ('wick_rejection(body_max: {25% | 35%}, wick_min: 45%)', 'must be one pattern'),
+    ('hammer(', 'not one Filang can answer here'),
+    ('on BTCUSDT 1h\nfind hammer', 'differs from the loaded recording'),
+    ('on BTCUSDT 15m\nfind hammer\ngroup by completed_trend(frame: 4h)', 'no `group by` or `measure`'),
+    ('on BTCUSDT 15m\nfind hammer\nmeasure close_return(after: [1h, 4h])', 'no `group by` or `measure`'),
+    ('hammer where weekday(nyse_regular) = fri', 'nyse_regular calendar'),
 ])
-def test_patterns_filang_cannot_answer_are_refused_with_its_reason(bars, definition, message):
+def test_questions_filang_cannot_answer_are_refused_with_its_reason(bars, definition, message):
     with pytest.raises(ValueError, match=message):
         filang_pattern(bars, definition)
 
@@ -207,6 +245,8 @@ def test_invalid_data_and_arguments_fail_before_the_engine_is_asked(bars, monkey
         filang_pattern(bars, 'hammer()', interval_seconds=90)
     with pytest.raises(ValueError, match='definition'):
         filang_pattern(bars, '   ')
+    with pytest.raises(ValueError, match='candidate'):
+        filang_pattern(bars, 'hammer()', candidate=-1)
 
 
 @pytest.mark.parametrize('column,value', [
