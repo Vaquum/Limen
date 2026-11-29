@@ -8,14 +8,11 @@ import numpy.typing as npt
 import polars as pl
 
 from limen._optional import require_optional
+from limen.features._filang_inputs import COUNTER_COLUMNS, PRICE_COLUMNS, recording_csv
 from limen.features._market_calendar import load_sessions
 
 Answers = npt.NDArray[np.int8]
 
-PRICE_COLUMNS = ('open', 'high', 'low', 'close', 'volume')
-# The counters Filang's dimensions are read from, under Limen's kline names. USDT traded is liquidity_sum,
-# taker-buy USDT is the part of it the buyer-maker side did not trade, and trades is no_of_trades.
-COUNTER_COLUMNS = ('liquidity_sum', 'maker_liquidity', 'no_of_trades')
 _KEEP = 6
 _KEEP_ANSWERS = 32
 
@@ -37,6 +34,7 @@ class _Rows(TypedDict):
 
 class _Engine(Protocol):
     def load_csv(self, csv: str, interval_ms: int) -> None: ...
+    def install_definition(self, text: str, sha256: str) -> None: ...
     def check(self, query: str) -> dict[str, int]: ...
     def describe_study(self, query: str) -> dict[str, dict[str, object]]: ...
     def study(self, query: str, *, candidate: int) -> dict[str, list[_Result]]: ...
@@ -48,7 +46,7 @@ class _Recording:
 
     '''One frame loaded into the Filang engine, with the answers already asked of it.'''
 
-    def __init__(self, frame: pl.DataFrame, interval_seconds: int) -> None:
+    def __init__(self, frame: pl.DataFrame, interval_seconds: int, definitions: tuple[str, ...] = ()) -> None:
         super().__init__()
         backend = require_optional('filang_engine', 'filang', 'filang')
         self._error = cast(type[Exception], backend.FilangError)
@@ -56,9 +54,14 @@ class _Recording:
         opens = frame['datetime'].dt.epoch('ms').to_numpy().astype(np.int64)
         self._row: dict[int, int] = {int(opens[row]) + interval_seconds * 1000: row for row in range(opens.shape[0])}
         self._answers: dict[str, Answers] = {}
-        csv = _csv(frame, opens)
+        csv = recording_csv(frame, opens)
         self.engine = cast(Callable[[], _Engine], backend.Engine)()
         self.engine.load_csv(csv, interval_seconds * 1000)
+        for text in definitions:
+            try:
+                self.engine.install_definition(text, hashlib.sha256(text.encode()).hexdigest())
+            except self._error as error:
+                raise ValueError(f'filang_pattern definition is not one Filang installs: {error}') from error
 
     def _rows(self, closes: list[int]) -> list[int]:
         try:
@@ -105,41 +108,19 @@ class _Recording:
 _RECORDINGS: dict[str, _Recording] = {}
 
 
-def _csv(frame: pl.DataFrame, opens: npt.NDArray[np.int64]) -> str:
-    prices = [frame[name].to_numpy().astype(np.float64) for name in PRICE_COLUMNS]
-    if not all(name in frame.columns for name in COUNTER_COLUMNS):
-        return '\n'.join(['open_ms,open,high,low,close,volume', *(_bar(opens, prices, i) for i in range(frame.height))]) + '\n'
-    traded = frame['liquidity_sum'].to_numpy().astype(np.float64)
-    taker_buy = traded - frame['maker_liquidity'].to_numpy().astype(np.float64)
-    trades = frame['no_of_trades'].to_numpy().astype(np.int64)
-    if not (bool(np.isfinite(traded).all()) and bool((taker_buy >= 0).all()) and bool((trades >= 0).all())):
-        raise ValueError('filang_pattern data has liquidity_sum, maker_liquidity or no_of_trades values that cannot be right')
-    # Amounts are written with repr so the engine reads back the same float.
-    lines = ['open_ms,open,high,low,close,base_volume,volume,taker_buy_volume,trade_count']
-    lines += [','.join((_bar(opens, prices, i), repr(float(traded[i])), repr(float(taker_buy[i])), str(int(trades[i]))))
-              for i in range(frame.height)]
-    return '\n'.join(lines) + '\n'
-
-
-def _bar(opens: npt.NDArray[np.int64], prices: list[npt.NDArray[np.float64]], row: int) -> str:
-    values = [f'{column[row]:.2f}' for column in prices[:4]]
-    if any(float(value) != column[row] for value, column in zip(values, prices[:4], strict=True)):
-        raise ValueError('filang_pattern OHLC prices must be exactly representable with two decimal places')
-    return ','.join((str(int(opens[row])), *values, f'{prices[4][row]:.5f}'))
-
-
-def _recording(frame: pl.DataFrame, interval_seconds: int) -> _Recording:
+def _recording(frame: pl.DataFrame, interval_seconds: int, definitions: tuple[str, ...]) -> _Recording:
     columns = ('datetime', *PRICE_COLUMNS, *(name for name in COUNTER_COLUMNS if name in frame.columns))
     digest = hashlib.blake2b(b''.join(frame[name].to_numpy().tobytes() for name in columns), digest_size=16)
-    key = f'{digest.hexdigest()}:{interval_seconds}'
+    key = f"{digest.hexdigest()}:{interval_seconds}:{hashlib.sha256(chr(0).join(definitions).encode()).hexdigest()}"
     if key not in _RECORDINGS:
         while len(_RECORDINGS) >= _KEEP:
             _RECORDINGS.pop(next(iter(_RECORDINGS))).engine.close()
-        _RECORDINGS[key] = _Recording(frame, interval_seconds)
+        _RECORDINGS[key] = _Recording(frame, interval_seconds, definitions)
     return _RECORDINGS[key]
 
 
-def pattern_answers(frame: pl.DataFrame, definition: str, interval_seconds: int, candidate: int = 0) -> Answers:
+def pattern_answers(frame: pl.DataFrame, definition: str, interval_seconds: int, candidate: int = 0,
+                    definitions: tuple[str, ...] = ()) -> Answers:
 
     '''
     Compute one Filang question's answer at every row: 1 true, 0 false, -1 unknown.
@@ -149,11 +130,12 @@ def pattern_answers(frame: pl.DataFrame, definition: str, interval_seconds: int,
         definition (str): Filang question as Query writes it, or only what follows its `find`
         interval_seconds (int): Bar length of the dataset in seconds
         candidate (int): Index of the candidate to answer when the question has choices
+        definitions (tuple[str, ...]): Filang definition texts installed in the engine before the question is asked
 
     Returns:
         npt.NDArray[np.int8]: One answer per row of the frame
     '''
 
-    recording = _recording(frame, interval_seconds)
+    recording = _recording(frame, interval_seconds, definitions)
     text = definition.strip()
     return recording.answer(text if re.match(r'on\s', text) else f'on BTCUSDT {recording.bar}\nfind {text}', candidate)

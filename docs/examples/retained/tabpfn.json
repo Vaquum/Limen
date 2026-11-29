@@ -1,6 +1,6 @@
 {
-  "observed_at": "2026-11-29T09:56:02.597967+00:00",
-  "execution_checkout_head": "a7dd72475197a58708c384183893452f3bf6e68e",
+  "observed_at": "2026-11-29T11:23:05.859525+00:00",
+  "execution_checkout_head": "e7d6fd281dbb977953d88bbf03b5f080ea8656e3",
   "package_version": "6.0.1",
   "package_sources": {
     "__init__.py": "b5a0a6e9f55a7d6d68bb07437839d7162bee116fc1b176886633d95b23acae74",
@@ -178,7 +178,8 @@
     "experiment/reducer/sanity_reducer.py": "fe7074387f6f846e881882f0774379fb200add481c607345afe862116f3ecbd8",
     "experiment/reducer/saturation_reducer.py": "a75527b2145cdf58f79d619f433c9910eb5800653f51c8dac65f63c1e2bde677",
     "features/__init__.py": "7d42f5a96b5d8f25e7907987aaa1c0fff1b5e97c825c6e6464ac7819aa4bf153",
-    "features/_filang_engine.py": "8357333c9fc24d85b5a2224828e9fb71345f966fbf402eb64f5cb49ab5a74526",
+    "features/_filang_engine.py": "cb0d90bab13fb42753f110899dfaefa2b5ecb73cdcb052dc2de7278aae8e9754",
+    "features/_filang_inputs.py": "66c5d71ec81c4a39c47479249daadfd56f3de34857be1df4152c893e2a5a1cb7",
     "features/_market_calendar.py": "cf86cba4293f78503e385245f89b197e33f368a2ade079c5a90a533a1ad4ab65",
     "features/_regime_audit.py": "672fa7b9bf4a93e905d9d42dfe04856e136201781f09061ffc25d37fc2e7305c",
     "features/_regime_config.py": "0ac786369e9a97aa2b4ccbbe0f40d6ae53e7456df7390e1326474334807fae0e",
@@ -217,7 +218,7 @@
     "features/ema_alignment.py": "ab2d7983bfa3368a016e4ecb7f99abac16e90622dc8dd69612b545a29fd030ec",
     "features/entry_score_microstructure.py": "45eecc752ac5b7e1e9b3fbc90521ad5f7f7f84ae31f8b1f9f799bbf986e6840d",
     "features/feature_aliases.py": "13a98e15f38291a1cd34177dec12e7305433d25afdeed9c7a664649ca8a083a8",
-    "features/filang_pattern.py": "928b408bc254452fcdabf85957a470cc74a3ad05e3201cdaa47c0476ad60cdf7",
+    "features/filang_pattern.py": "42e6bb6a43ed3b902df077d08342dcb61dc595b510f7c43990083832d68b394a",
     "features/fractional_diff.py": "1c9eda8d44c57c14066540952fa90f524dda03b6a7f40bb4958d61bca9b9f10e",
     "features/gap_high.py": "54de367ba9084f24df822a84e53c19fe2e9bd4edd3bd48277de4d02f4353be75",
     "features/garman_klass_volatility.py": "23aec9f9e8c58459b8b6b6536371642e75a680645b681e26225cae40d3d7f9c3",
