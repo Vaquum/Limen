@@ -1,6 +1,6 @@
 {
-  "observed_at": "2026-11-29T09:48:47.491276+00:00",
-  "execution_checkout_head": "ecfefb06a4e1db62c046f1102c65a30586b6f183",
+  "observed_at": "2026-11-29T09:56:02.597967+00:00",
+  "execution_checkout_head": "a7dd72475197a58708c384183893452f3bf6e68e",
   "package_version": "6.0.1",
   "package_sources": {
     "__init__.py": "b5a0a6e9f55a7d6d68bb07437839d7162bee116fc1b176886633d95b23acae74",
@@ -179,7 +179,7 @@
     "experiment/reducer/saturation_reducer.py": "a75527b2145cdf58f79d619f433c9910eb5800653f51c8dac65f63c1e2bde677",
     "features/__init__.py": "7d42f5a96b5d8f25e7907987aaa1c0fff1b5e97c825c6e6464ac7819aa4bf153",
     "features/_filang_engine.py": "8357333c9fc24d85b5a2224828e9fb71345f966fbf402eb64f5cb49ab5a74526",
-    "features/_market_calendar.py": "723af8232a1235d5346d70afe7acdbfd9af62a4b1f1ce761c2fc800f0868cffb",
+    "features/_market_calendar.py": "cf86cba4293f78503e385245f89b197e33f368a2ade079c5a90a533a1ad4ab65",
     "features/_regime_audit.py": "672fa7b9bf4a93e905d9d42dfe04856e136201781f09061ffc25d37fc2e7305c",
     "features/_regime_config.py": "0ac786369e9a97aa2b4ccbbe0f40d6ae53e7456df7390e1326474334807fae0e",
     "features/_regime_contract.py": "94bb114dfc889b8b06d50bb12d8013734beda97241ea0918d12d465e8d5a76d6",
