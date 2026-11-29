@@ -964,16 +964,7 @@ def filang_pattern(data: pl.DataFrame | pl.LazyFrame, definition: str, candidate
 
 Compute where a Filang question holds, with a fixed-length position after each match.
 
-The question is answered whole by the Filang engine from the optional `filang` package (`pip install vaquum-limen[filang]`); Limen holds no pattern logic of its own. Paste a question as Query writes it, with its `on` line, `let` bindings, `find` event and `where` conditions:
-
-```text
-on BTCUSDT 15m
-let over = {4h | 12h}
-find breach_reclaim(prior_low(over: over))
-where candle_share(lower_wick, min: {40% | 50%})
-```
-
-or only what follows its `find`, such as `breach_reclaim(prior_low(over: 4h)) where candle_share(lower_wick, min: 40%)`, which is asked on BTCUSDT at the dataset's bar size. The `on` line must name the dataset's bar size. Choices such as `{4h | 12h}` make one candidate per combination, the last choice varying fastest, and `candidate` picks one, so a search sweeps the choices by sweeping `candidate`. A manifest passes a choice through unchanged; a `{name}` field elsewhere in the question is filled from the round's parameters. `group by` and `measure` are refused: the feature answers where a question holds, and a search reads outcomes through `hold_bars` and the backtest. At a close where Filang cannot decide, for example with too little history, the event is 0 and the unknown column is 1; Filang decides each close with strong Kleene logic, so a false event or condition decides it false. A question that reads volume, trades, delta, size or imbalance also needs the `liquidity_sum`, `maker_liquidity` and `no_of_trades` columns of the native spot klines.
+The question is answered whole by the Filang engine from the optional `filang` package (`pip install vaquum-limen[filang]`); Limen holds no pattern logic of its own. Pass a question as Query writes it, with its `on` line, `let` bindings, `find` event and `where` conditions on separate lines, such as `on BTCUSDT 15m`, `let over = {4h | 12h}`, `find breach_reclaim(prior_low(over: over))` and `where candle_share(lower_wick, min: {40% | 50%})`, or only what follows its `find`, such as `breach_reclaim(prior_low(over: 4h)) where candle_share(lower_wick, min: 40%)`, which is asked on BTCUSDT at the dataset's bar size. The `on` line must name the dataset's bar size. Choices such as `{4h | 12h}` make one candidate per combination, the last choice varying fastest, and `candidate` picks one, so a search sweeps the choices by sweeping `candidate`. A manifest passes a choice through unchanged; a `{name}` field elsewhere in the question is filled from the round's parameters. `group by` and `measure` are refused: the feature answers where a question holds, and a search reads outcomes through `hold_bars` and the backtest. At a close where Filang cannot decide, for example with too little history, the event is 0 and the unknown column is 1; Filang decides each close with strong Kleene logic, so a false event or condition decides it false. A question that reads volume, trades, delta, size or imbalance also needs the `liquidity_sum`, `maker_liquidity` and `no_of_trades` columns of the native spot klines.
 
 | Argument | Contract |
 | --- | --- |
