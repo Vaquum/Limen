@@ -207,6 +207,38 @@ def test_the_table_is_loaded_once_per_engine_and_only_for_session_questions(monk
     assert tables == [_market_calendar.TABLE] * 2
 
 
+DEFINITION = (Path(__file__).parent / 'fixtures/filang/long_wick_reclaim.v1.json').read_text()
+WRITTEN_OUT = 'breach_reclaim(prior_low(over: 4h)) where candle_share(lower_wick, min: {wick}) where range_multiple(over: 4h, min: 1.5)'
+
+
+# Filang's example definition, `long_wick_reclaim`, gives 126 cases on these bars with its defaults (Filang's study
+# README). Installed in Limen it answers as the question its body writes out.
+@pytest.mark.parametrize('call,wick,count', [('long_wick_reclaim()', '50%', 126), ('long_wick_reclaim(wick: 40%)', '40%', None)])
+def test_an_installed_definition_answers_as_its_body_written_out(bars, call, wick, count):
+    installed = filang_pattern(bars, call, definitions=[DEFINITION])
+    written = filang_pattern(bars, WRITTEN_OUT.format(wick=wick))
+    assert_frame_equal(installed, written)
+    assert int(installed['filang_event'].sum()) == (count if count is not None else int(written['filang_event'].sum())) > 0
+
+
+def test_definitions_are_needed_checked_and_kept_apart(bars):
+    with pytest.raises(ValueError, match='not one Filang can answer here'):
+        filang_pattern(bars, 'long_wick_reclaim()')
+    artifact = json.loads(DEFINITION)
+    artifact['conformance'][0]['expect'] = 'false' if artifact['conformance'][0]['expect'] == 'true' else 'true'
+    broken = json.dumps(artifact)
+    with pytest.raises(ValueError, match='not one Filang installs'):
+        filang_pattern(bars, 'long_wick_reclaim()', definitions=[broken])
+    with pytest.raises(ValueError, match='definitions must be Filang definition texts'):
+        filang_pattern(bars, 'hammer()', definitions=DEFINITION)
+    # The same bars with and without a definition are separate engines: asking without it after asking with it is
+    # still refused, and the answers with it are unchanged.
+    first = filang_pattern(bars, 'long_wick_reclaim()', definitions=[DEFINITION])
+    with pytest.raises(ValueError, match='not one Filang can answer here'):
+        filang_pattern(bars, 'long_wick_reclaim()')
+    assert_frame_equal(filang_pattern(bars, 'long_wick_reclaim()', definitions=[DEFINITION]), first)
+
+
 def test_readings_of_the_counters_equal_plain_arithmetic_on_the_columns(bars):
     traded = bars['liquidity_sum'].to_numpy()
     taker_buy = traded - bars['maker_liquidity'].to_numpy()
