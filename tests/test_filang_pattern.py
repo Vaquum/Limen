@@ -1,3 +1,5 @@
+import hashlib
+import json
 from importlib import import_module
 from pathlib import Path
 from unittest.mock import Mock
@@ -9,7 +11,7 @@ from filang_engine import Engine
 from polars.testing import assert_frame_equal
 
 from limen import features
-from limen.features import _filang_engine
+from limen.features import _filang_engine, _market_calendar
 from limen.experiment.manifest_core import _resolve_params
 from limen.features.filang_pattern import filang_pattern
 
@@ -72,6 +74,8 @@ def query(bars):
     row = {t + step: i for i, t in enumerate(frame['datetime'].to_list())}
     with Engine() as engine:
         engine.load_csv('\n'.join(lines) + '\n', step)
+        # The engine's own five-month NYSE table, which starts at midnight of 1 January 2025 in New York.
+        engine.set_calendar('')
 
         def answer(question: str) -> np.ndarray:
             # 1 where the question holds, -1 at the closes the engine names as undecided, 0 elsewhere.
@@ -122,6 +126,85 @@ def test_a_manifest_passes_filang_choices_through_and_fills_its_own_parameters()
     resolved = _resolve_params(template, {'least': 1.5, 'pick': 1})
     assert resolved == {'definition': CHOICES.replace('min: {1.5 | 2}', 'min: 1.5'), 'candidate': 1}
     assert _resolve_params({'definition': 'find {{4h | 12h}} at {{least}}'}, {}) == {'definition': 'find {4h | 12h} at {least}'}
+
+
+SESSIONS = [
+    'on BTCUSDT 15m\nfind hammer\nwhere weekday(nyse_regular) = fri',
+    'on BTCUSDT 15m\nfind hammer\nwhere session_tail(nyse_regular, last: 1h)',
+    'on BTCUSDT 15m\nfind candle_relation(price(close), is: above, right: price(open))\nwhere weekday(nyse_regular) = mon',
+]
+
+
+@pytest.mark.parametrize('question', SESSIONS)
+def test_session_questions_read_the_published_calendar(bars, query, question):
+    result = filang_pattern(bars, question)
+    events = result['filang_event'].to_numpy()
+    own = query(question)
+    np.testing.assert_array_equal(events, (own == 1).astype(np.int8))
+    assert events.any()
+    # The published calendar covers every close of these bars. The engine's own table leaves undecided only the
+    # closes before New York's 1 January, which the published one settles.
+    assert int(result['filang_unknown'].sum()) == 0
+    closes = bars['datetime'].dt.epoch('ms').to_numpy()[own == -1] + 900_000
+    assert closes.size and (closes <= 1_735_707_600_000).all()
+
+
+def _published(monkeypatch, sessions: dict, manifest_sha: str | None = None) -> None:
+    raw = json.dumps(sessions).encode()
+    files = {'nyse_sessions.json': raw, 'manifest.json': json.dumps(
+        {'files': {'nyse_sessions.json': {'sha256': manifest_sha or hashlib.sha256(raw).hexdigest()}}}).encode()}
+    monkeypatch.setattr(_market_calendar, '_read', files.__getitem__)
+    _market_calendar.nyse_table.cache_clear()
+
+
+def _sessions(weekday: str = 'mon') -> dict:
+    meta = {'exchange': 'XNYS', 'timezone': 'America/New_York', 'coverage': {'start': '2025-03-07', 'end': '2025-03-11'}}
+    return {'projection_version': 'market_sessions/1', 'meta': meta, 'records': [
+        {'date': '2025-03-07', 'weekday': 'fri', 'close_at': '2025-03-07T21:00:00Z'},
+        {'date': '2025-03-10', 'weekday': weekday, 'close_at': '2025-03-10T20:00:00Z'}]}
+
+
+def test_the_session_table_is_the_published_sessions_on_new_york_days(monkeypatch):
+    # New York moved to summer time on 9 March 2025, so its days start at 05:00 UTC before and 04:00 UTC after.
+    _published(monkeypatch, _sessions())
+    try:
+        assert _market_calendar.nyse_table() == (
+            '1741323600000\t1741665600000\n'
+            '1741323600000\t1741381200000\tfri\n'
+            '1741579200000\t1741636800000\tmon\n')
+    finally:
+        _market_calendar.nyse_table.cache_clear()
+
+
+@pytest.mark.parametrize('weekday,manifest_sha,message', [
+    ('mon', '0' * 64, 'differs from its manifest'),
+    ('tue', None, 'does not close on its New York day'),
+])
+def test_a_session_table_that_disagrees_with_its_files_is_refused(monkeypatch, weekday, manifest_sha, message):
+    _published(monkeypatch, _sessions(weekday), manifest_sha)
+    try:
+        with pytest.raises(ValueError, match=message):
+            _market_calendar.nyse_table()
+    finally:
+        _market_calendar.nyse_table.cache_clear()
+
+
+def test_the_table_is_loaded_once_per_engine_and_only_for_session_questions(monkeypatch):
+    tables: list[str | None] = []
+
+    class Recording:
+        def set_calendar(self, tsv: str = '', *, table: str | None = None) -> None:
+            assert tsv == 'sessions'
+            tables.append(table)
+    monkeypatch.setattr(_market_calendar, 'nyse_table', lambda: 'sessions')
+    first = Recording()
+    _market_calendar.load_sessions(first, 'on BTCUSDT 15m\nfind hammer')
+    assert tables == []
+    for question in SESSIONS:
+        _market_calendar.load_sessions(first, question)
+    assert tables == [_market_calendar.TABLE]
+    _market_calendar.load_sessions(Recording(), SESSIONS[0])
+    assert tables == [_market_calendar.TABLE] * 2
 
 
 def test_readings_of_the_counters_equal_plain_arithmetic_on_the_columns(bars):
@@ -226,7 +309,6 @@ def test_answer_cache_is_fifo_bounded_and_evicted_answers_are_recomputed(bars):
     ('on BTCUSDT 1h\nfind hammer', 'differs from the loaded recording'),
     ('on BTCUSDT 15m\nfind hammer\ngroup by completed_trend(frame: 4h)', 'no `group by` or `measure`'),
     ('on BTCUSDT 15m\nfind hammer\nmeasure close_return(after: [1h, 4h])', 'no `group by` or `measure`'),
-    ('hammer where weekday(nyse_regular) = fri', 'nyse_regular calendar'),
 ])
 def test_questions_filang_cannot_answer_are_refused_with_its_reason(bars, definition, message):
     with pytest.raises(ValueError, match=message):

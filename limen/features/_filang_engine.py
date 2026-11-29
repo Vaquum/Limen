@@ -8,6 +8,7 @@ import numpy.typing as npt
 import polars as pl
 
 from limen._optional import require_optional
+from limen.features._market_calendar import load_sessions
 
 Answers = npt.NDArray[np.int8]
 
@@ -69,6 +70,7 @@ class _Recording:
         key = f'{candidate}\n{question}'
         if key not in self._answers:
             try:
+                load_sessions(self.engine, question)
                 plan = self.engine.describe_study(question)['ast']
                 if plan['group'] is not None or plan['measures']:
                     raise ValueError('filang_pattern takes no `group by` or `measure`: it answers where a question holds')
@@ -106,9 +108,7 @@ _RECORDINGS: dict[str, _Recording] = {}
 def _csv(frame: pl.DataFrame, opens: npt.NDArray[np.int64]) -> str:
     prices = [frame[name].to_numpy().astype(np.float64) for name in PRICE_COLUMNS]
     if not all(name in frame.columns for name in COUNTER_COLUMNS):
-        lines = ['open_ms,open,high,low,close,volume']
-        lines += [_bar(opens, prices, i) for i in range(frame.height)]
-        return '\n'.join(lines) + '\n'
+        return '\n'.join(['open_ms,open,high,low,close,volume', *(_bar(opens, prices, i) for i in range(frame.height))]) + '\n'
     traded = frame['liquidity_sum'].to_numpy().astype(np.float64)
     taker_buy = traded - frame['maker_liquidity'].to_numpy().astype(np.float64)
     trades = frame['no_of_trades'].to_numpy().astype(np.int64)
