@@ -487,9 +487,9 @@ execnet==2.1.2 \
     --hash=sha256:63d83bfdd9a23e35b9c6a3261412324f964c2ec8dcd8d3c6916ee9373e0befcd \
     --hash=sha256:67fba928dd5a544b783f6056f449e5e3931a5c378b128bc18501f7ea79e296ec
     # via pytest-xdist
-filang==0.10.0.post85 \
-    --hash=sha256:2b77ce87f7624e868229712535323875dffc964b7508d6b306b8fb1b1e1cf1fb \
-    --hash=sha256:73a0151b9f2c496a305df217c125e07faaf95bec9eda43b263ac756c7be63561
+filang==0.10.0.post98 \
+    --hash=sha256:3c6a257ef8e29aabe9e76ced361e2f667141fcbfdbf54ee5c5ef564cb8c44bf4 \
+    --hash=sha256:7d4a43599387459602daf622a9ed03df4a321f3189dfba976860d05b43b86af4
     # via
     #   -c requirements/constraints.txt
     #   vaquum-limen

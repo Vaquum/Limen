@@ -74,8 +74,8 @@ def query(bars):
     row = {t + step: i for i, t in enumerate(frame['datetime'].to_list())}
     with Engine() as engine:
         engine.load_csv('\n'.join(lines) + '\n', step)
-        # The engine's own five-month NYSE table, which starts at midnight of 1 January 2025 in New York.
-        engine.set_calendar('')
+        # The published NYSE sessions Limen reads, at its pinned revision: the engine bundles no table of its own.
+        engine.set_calendar(_market_calendar.nyse_table(), table=_market_calendar.TABLE)
 
         def answer(question: str) -> np.ndarray:
             # 1 where the question holds, -1 at the closes the engine names as undecided, 0 elsewhere.
@@ -139,14 +139,12 @@ SESSIONS = [
 def test_session_questions_read_the_published_calendar(bars, query, question):
     result = filang_pattern(bars, question)
     events = result['filang_event'].to_numpy()
-    own = query(question)
-    np.testing.assert_array_equal(events, (own == 1).astype(np.int8))
+    asked = query(question)
+    np.testing.assert_array_equal(events, (asked == 1).astype(np.int8))
+    np.testing.assert_array_equal(result['filang_unknown'].to_numpy(), (asked == -1).astype(np.int8))
     assert events.any()
-    # The published calendar covers every close of these bars. The engine's own table leaves undecided only the
-    # closes before New York's 1 January, which the published one settles.
+    # The published sessions cover every close of these bars, so none is undecided.
     assert int(result['filang_unknown'].sum()) == 0
-    closes = bars['datetime'].dt.epoch('ms').to_numpy()[own == -1] + 900_000
-    assert closes.size and (closes <= 1_735_707_600_000).all()
 
 
 def _published(monkeypatch, sessions: dict, manifest_sha: str | None = None) -> None:
