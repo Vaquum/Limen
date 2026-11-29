@@ -577,7 +577,7 @@
   "limen/features/classify_market_regime.py": 200,
   "limen/features/_regime_state.py": 190,
   "limen/features/_filang_engine.py": 120,
-  "limen/features/_filang_inputs.py": 31,
+  "limen/features/_filang_inputs.py": 33,
   "limen/features/_market_calendar.py": 70,
   "limen/_feature_constraints.py": 110,
   "limen/sfd/reference_architecture/gaussian_hmm_binary.py": 140,

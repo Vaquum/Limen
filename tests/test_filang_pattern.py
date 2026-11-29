@@ -229,7 +229,7 @@ def test_definitions_are_needed_checked_and_kept_apart(bars):
     broken = json.dumps(artifact)
     with pytest.raises(ValueError, match='not one Filang installs'):
         filang_pattern(bars, 'long_wick_reclaim()', definitions=[broken])
-    with pytest.raises(ValueError, match='definitions must be Filang definition texts'):
+    with pytest.raises(ValueError, match='definitions must be a list of Filang definition texts'):
         filang_pattern(bars, 'hammer()', definitions=DEFINITION)
     # The same bars with and without a definition are separate engines: asking without it after asking with it is
     # still refused, and the answers with it are unchanged.

@@ -1,4 +1,5 @@
 from collections.abc import Sequence
+from typing import cast
 
 import numpy as np
 import numpy.typing as npt
@@ -38,7 +39,8 @@ def question_text(definition: object) -> None:
         raise ValueError('definition must be a non-empty Filang question')
 
 
-def definition_texts(definitions: Sequence[str]) -> tuple[str, ...]:
-    if isinstance(definitions, str) or not all(text.strip() for text in definitions):
-        raise ValueError('definitions must be Filang definition texts')
-    return tuple(definitions)
+def definition_texts(definitions: object) -> tuple[str, ...]:
+    texts = cast(Sequence[object], definitions) if isinstance(definitions, (list, tuple)) else None
+    if texts is None or not all(isinstance(text, str) and text.strip() for text in texts):
+        raise ValueError('definitions must be a list of Filang definition texts')
+    return tuple(cast(Sequence[str], texts))
