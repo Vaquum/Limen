@@ -1,4 +1,4 @@
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
 from itertools import combinations
 from statistics import NormalDist
 import hashlib
@@ -161,6 +161,31 @@ def verify_acceptance(result, output, inputs):
     assert f'PBO: {report["pbo"]}' in markdown
     for name, passed in report['verdicts'].items():
         assert f'{name} ({report["thresholds"][name]}): {"pass" if passed else "fail"}' in markdown
+
+
+def verify_resting_bids(result, output, inputs):
+    day = pl.read_parquet(inputs / 'spot_1h_20240101_20241231.parquet').filter(pl.col('datetime').dt.date() == date(2024, 8, 5))
+    hour, start, low = 3_600_000_000_000, 1_722_816_000_000_000_000, day['low'][1]
+    opens = dict(day.select(pl.col('datetime').dt.epoch('ns'), 'open').iter_rows())
+    orders = pl.read_parquet(output / 'order-intents.parquet').select('intent_id', 'order_id')
+    fills = pl.read_parquet(output / 'order-fills.parquet').join(orders, on='intent_id')
+    for bid, limit in zip(result['bids'], range(55_000, 49_999, -1_000), strict=True):
+        # A tenth of 100,000 after a fee of 2 bps, in steps of 0.001; sold in thirds 2, 6 and 12 hours after the hour of the fill.
+        size, expected = int(1000 * 10_000 / (limit * 1.00002)), []
+        if low < limit * .999:
+            expected = [(start + 2 * hour, size / 1000, limit, size / 1000 * limit * .0002)]
+            for third, wait in enumerate((2, 6, 12)):
+                sold, time = (size * (third + 1) // 3 - size * third // 3) / 1000, start + (2 + wait) * hour
+                expected.append((time, -sold, opens[time] * .9995, sold * opens[time] * .9995 * .0005))
+        filled = size / 1000 if expected else 0
+        assert (bid['order_id'], bid['status'], bid['filled_quantity']) == (f'bid {limit}', 'filled' if expected else 'expired', filled), 'A bid differs from the recorded low of its hour'
+        recorded = fills.filter(pl.col('order_id') == bid['order_id']).select('time_ns', 'quantity_delta', 'fill_price', 'fee').rows()
+        assert len(recorded) == len(expected)
+        for row, values in zip(recorded, expected, strict=True):
+            assert row == pytest.approx(values, rel=1e-12, abs=0)
+        assert bid['quantity'] == size / 1000
+        assert bid['profit'] == pytest.approx(sum(-delta * price - fee for _, delta, price, fee in expected), rel=0, abs=1e-8)
+    assert sum(bid['profit'] for bid in result['bids']) == pytest.approx(result['metrics']['net_pnl'], rel=0, abs=1e-8)
 
 
 def verify(interface, name, result, output, inputs):
@@ -387,6 +412,7 @@ def verify(interface, name, result, output, inputs):
                 # Both are rounded to a quantity step: 0.00001 BTC of spot is worth less than 0.5 USDT.
                 assert spot * opens[time] == pytest.approx(weight * equity[time], rel=0, abs=.5)
                 assert leg == pytest.approx(-spot, rel=0, abs=1e-3)
+            verify_resting_bids(result['resting_bids'], output, inputs)
         else:
             assert result['rounds'] == 2 and len(set(result['contracts'])) == 2
             assert len(result['ledgers']) == 2

@@ -49,7 +49,7 @@ def execution(data_dir, output):
         getattr(funded, name).write_parquet(output / ('funded-' + name + '.parquet'))
     context = {'observations': observations.to_dicts(), 'partition': [start, end], 'contract': export_trade_contract(policy, inputs)}
     funded_context = context | {'contract': export_trade_contract(funded_policy, funded_inputs)}
-    return {'metrics': dict(ledger.metrics), 'contract_digest': ledger.contract_digest, 'fills': ledger.fills.to_dicts(), 'ledger_excerpt': ledger.fills.head(8).to_dicts(), 'episodes': ledger.episodes.to_dicts(), 'context': context, 'initial_equity': 10000, 'fee_bps': 7, 'slip_bps': 3, 'source_interval_seconds': 3600, 'funded': {'metrics': dict(funded.metrics), 'contract_digest': funded.contract_digest, 'payments': funded.funding.to_dicts(), 'fills': funded.fills.to_dicts(), 'context': funded_context, 'recorded_events': history.height, 'input_sha256': HASHES[FUNDING]}, 'shared_account': shared_account(inputs, funded_inputs, funding, output)}
+    return {'metrics': dict(ledger.metrics), 'contract_digest': ledger.contract_digest, 'fills': ledger.fills.to_dicts(), 'ledger_excerpt': ledger.fills.head(8).to_dicts(), 'episodes': ledger.episodes.to_dicts(), 'context': context, 'initial_equity': 10000, 'fee_bps': 7, 'slip_bps': 3, 'source_interval_seconds': 3600, 'funded': {'metrics': dict(funded.metrics), 'contract_digest': funded.contract_digest, 'payments': funded.funding.to_dicts(), 'fills': funded.fills.to_dicts(), 'context': funded_context, 'recorded_events': history.height, 'input_sha256': HASHES[FUNDING]}, 'shared_account': shared_account(inputs, funded_inputs, funding, output), 'resting_bids': resting_bids(hourly(data_dir, None), output)}
 ```
 
 ### Compiled Research
@@ -420,6 +420,7 @@ class TradeInputs:
     observations: pl.DataFrame
     funding_events: pl.DataFrame | None
     sources: tuple[SourceBinding, ...]
+    orders: pl.DataFrame | None = None
 ```
 
 <!-- reference: backtest-tradepolicy source=limen/backtest/trade_contract.py region=signature:TradePolicy role=signature -->
@@ -449,6 +450,8 @@ class TradePolicy:
     source_interval_seconds: float | None = None
     source_timestamp_role: Literal['start', 'end'] | None = None
     exit_rules: Mapping[str, JsonValue] | None = None
+    maker_fee_bps: float | None = None
+    max_volume_share: float | None = None
 ```
 
 <!-- reference: backtest-fundingpolicy source=limen/backtest/trade_contract.py region=signature:FundingPolicy role=signature -->
@@ -676,11 +679,82 @@ A book of coins held against BTC and counted in BTC differs in its policy: `Acco
 | `max_gross` | Limits the absolute values of all positions added up, without legs, as a fraction of shared equity. It is checked after every set of fills. Price moves between fills can carry the book above it; `gross_exposure` shows that and nothing is traded to correct it. |
 | Margin | Spot is paid in full and a perpetual requires its `initial_margin_fraction`, legs included, all from shared equity. The fraction defaults to `1.0`, so a book held against another contract declares the margin of its venue. |
 | End of trading | An instrument whose `partition_end_ns` comes before the end of the account closes at its last recorded price, with costs and the exit reason `delisted`. Missing rows never imply an end. |
-| Refused | Barriers, timers, holding limits and exit rules. |
+| Refused | Barriers, timers, holding limits, exit rules and [resting limit orders](#resting-limit-orders). |
 
 `equity` has one row per moment at which something happened, with `time_ns`, `equity`, `gross_exposure` and `net_return`. In `ledgers`, prices stay in the quote currency of the instrument and money is in the account currency. A ledger's `equity` is the starting balance plus the instrument's own profit, and its `net_return` is the change in that profit divided by shared equity. `conversions` lists every conversion with its price, amount and cost.
 
 A breached limit, a missing price or an exhausted balance stops the run with an error that names the instrument and the time. With one instrument quoted in the account currency, the ledger equals the one from `trade_execution`.
+
+## Resting limit orders
+
+A target trades at the next recorded price. A resting limit order waits at a price of its own and fills only when the market trades through it. `TradeInputs.orders` takes a table of such orders for one instrument, and `trade_execution` decides from the recorded bars which of them fill, when, and how much. The caller chooses prices and sizes and calls it from Python; a Manifest does not take orders.
+
+| Column | Type | Meaning |
+|---|---|---|
+| `order_id` | `String` | A name that no other order of the run has. |
+| `side` | `String` | `buy` or `sell`. |
+| `quantity` or `equity_share` | `Float64` | The size: an amount in the base currency, or a share of the equity at the moment the order becomes active. Each order has one of the two. |
+| `limit_price` | `Float64` | The price at which the order waits and fills. |
+| `active_at_ns`, `expires_at_ns` | `Int64` | When its life starts and ends, in UTC nanoseconds. |
+| `trade_through_bps` | `Float64` | How far beyond the limit the market must trade. |
+| `close_after_ns` | `List(Int64)` | Optional waiting times. What the order fills is closed by market orders in as many equal parts, each after its own wait. |
+
+The six bids below rest under the market for one hour of 5 August 2024, each for a tenth of the equity. A bid fills once the price trades more than 10 bps below it. What it bought is sold in thirds after 2, 6 and 12 hours. Prices, sizes and times are declared for the example and are not a strategy.
+
+<!-- example: backtest-resting-bids source=docs/examples/python-research/order_cases.py region=resting_bids scenario=execution interface=python role=executed -->
+```python
+def resting_bids(bars, output):
+    hour, time = 3600 * 1_000_000_000, pl.col('datetime').dt.epoch('ns')
+    observations = bars.filter(pl.col('datetime').dt.date() == date(2024, 8, 5)).select(
+        time.cast(pl.String).alias('row_id'), time.alias('start_ns'), (time + hour).alias('end_ns'),
+        time.alias('open_available_at_ns'), (time + hour).alias('available_at_ns'), 'open', 'high', 'low', 'close')
+    start, end = observations['start_ns'][0], observations['end_ns'][-1]
+    # Prices, sizes and times are declared for this example. The bids rest from 01:00 to 02:00 UTC.
+    orders = pl.DataFrame({'limit_price': [55000.0, 54000.0, 53000.0, 52000.0, 51000.0, 50000.0]}).select(
+        pl.format('bid {}', pl.col('limit_price').cast(pl.Int64)).alias('order_id'), pl.lit('buy').alias('side'),
+        pl.lit(0.1).alias('equity_share'), 'limit_price', pl.lit(10.0).alias('trade_through_bps'),
+        pl.lit(start + hour, pl.Int64).alias('active_at_ns'), pl.lit(start + 2 * hour, pl.Int64).alias('expires_at_ns'),
+        pl.lit([2 * hour, 6 * hour, 12 * hour], pl.List(pl.Int64)).alias('close_after_ns'))
+    no_targets = pl.DataFrame(schema={'row_id': pl.String, 'available_at_ns': pl.Int64, 'target': pl.Float64})
+    source = source_binding(observations, 'spot_1h_20240101_20241231.parquet', start, end, hour, 'recorded hourly prices')
+    policy = TradePolicy(ProductSpec('linear_perpetual', 'BTCUSDT', 'BTC', 'USDT', 0.001, 5), fee_bps=5, slip_bps=5, maker_fee_bps=2)
+    ledger = trade_execution(TradeInputs(100000, start, end, no_targets, observations, None, (source,), orders), policy)
+    ledger.intents.write_parquet(output / 'order-intents.parquet')
+    ledger.fills.write_parquet(output / 'order-fills.parquet')
+    # Every fill belongs to an order through its intent, so the cash of its fills is the profit of a closed lot.
+    cash = -pl.col('quantity_delta') * pl.col('fill_price') - pl.col('fee')
+    profits = ledger.fills.join(ledger.intents.select('intent_id', 'order_id'), on='intent_id').group_by('order_id').agg(cash.sum().alias('profit'))
+    bids = ledger.intents.filter(pl.col('reason') == 'order').join(profits, on='order_id', how='left').sort('limit_price', descending=True)
+    return {'contract_digest': ledger.contract_digest, 'metrics': dict(ledger.metrics),
+            'bids': bids.select('order_id', 'quantity', 'filled_quantity', 'status', pl.col('profit').fill_null(0)).to_dicts()}
+```
+
+The market fell through three of the bids within that hour, and the other three expired. Each lot has its own profit, after fees and slippage:
+
+<!-- result: backtest-resting-bids-outcome interface=python scenario=execution fields=resting_bids.bids[].order_id,resting_bids.bids[].quantity,resting_bids.bids[].filled_quantity,resting_bids.bids[].status,resting_bids.bids[].profit -->
+
+| Subject | Rule |
+|---|---|
+| Fill | A buy fills when the low of a bar is more than `trade_through_bps` below its limit, a sell when the high is more than that above it. A touch never fills, also at `0`. A missing bar fills nothing; `max_price_gap_seconds` refuses gaps. |
+| Price | The limit, also when the bar opens beyond it, as for a take-profit. An order whose limit is already beyond the market when it becomes active also fills at its limit, and does not turn into a market order. |
+| Life | Only bars that lie wholly between `active_at_ns` and `expires_at_ns` can fill an order. If a bar that lies partly outside would have filled it, the run stops, because the recorded high and low may come from the wrong side of that moment. Finer observations answer the question. |
+| Clock | A fill is booked when its bar completes. Funding due at that moment is paid on the position before it. |
+| Size | Fixed when the order becomes active, from what was known by then, and rounded down to `quantity_step`. An `equity_share` is a share of the equity left after the order's own fee. Orders reserve nothing for each other. A size of less than one step or below `min_notional` gives `no_fill`. |
+| Costs | A limit fill pays `maker_fee_bps`, which a run with orders must declare, and no slippage. A scheduled close pays `fee_bps` and `slip_bps`. |
+| Volume | `max_volume_share` limits what all orders together take from one bar, as a share of its recorded `volume` in the base currency. The order nearest to the open goes first, and what is left of an order keeps resting until it expires. Unset, an order fills in full. |
+| Closes | A wait counts from the moment the fill is booked, and its part trades at the first recorded price from then on, as a changed target does; `0` is the end of the same bar. Parts are equal to within one `quantity_step` and need no minimum size. A part that comes due after the run stays open. |
+| Position | All orders of a run share one position. An offer that fills reduces it, and does not cancel the scheduled closes of an earlier bid. A sale of more spot than the account holds stops the run, as does a fill that takes the position above `max_exposure`; the error names the order and the time. |
+| Refused | Targets, so `signals` is an empty table, and the settings that only targets use: `notional_rate`, `signal_change_bps`, `flat_threshold`, `execution_lag_seconds`, barriers, timers, holding limits and exit rules. A [shared account](#several-instruments-from-one-shared-balance) and a [cost comparison](#recorded-execution-price-costs) refuse orders. A run without orders refuses `maker_fee_bps` and `max_volume_share`. |
+
+`intents` has a row for every order and every scheduled close that came due, with `order_id`, `order_type`, `limit_price`, and the signed `quantity` and `filled_quantity`. An order ends as `filled`, `partly_filled`, `expired` or `no_fill`, and stays `pending` if the run ends first. `fills` carries `order_type` and `limit_price`. An episode runs from flat to flat, so one completed trade can cover several lots. `avg_absolute_exposure` averages every state of the run. A run without orders keeps its ledger, columns and digest.
+
+### What resting orders leave out
+
+- **The queue.** Orders ahead of yours at the same price are unknown. `trade_through_bps` stands in for them: the further the market trades beyond the limit, the surer it is that the whole price level was filled.
+- **Your own effect on the price.** The recorded bars are taken as they were, as though the order had not been there. `max_volume_share` keeps the size credible; it does not move the price.
+- **The path inside a bar.** Which of the high and the low came first is unknown, so nothing that fills in a bar is closed before its end. Equity and margin are checked at recorded opens and closes, and a low that would have liquidated the position between them goes unnoticed.
+- **Margin for waiting orders.** Resting orders hold back no balance, and all of them may fill at once.
+- **The venue.** Limits on the number or distance of orders, rejected orders and outages are not represented.
 
 ## Causal entry barriers (research only)
 
