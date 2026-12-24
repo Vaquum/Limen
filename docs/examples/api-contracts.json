@@ -474,6 +474,16 @@
     "symbol": "utils",
     "role": "module"
   },
+  "limen.backtest.AccountLedger": {
+    "source": "limen/backtest/account_execution.py",
+    "symbol": "AccountLedger",
+    "role": "signature"
+  },
+  "limen.backtest.AccountPolicy": {
+    "source": "limen/backtest/account_execution.py",
+    "symbol": "AccountPolicy",
+    "role": "signature"
+  },
   "limen.backtest.ExecutionResult": {
     "source": "limen/backtest/long_flat_strategy.py",
     "symbol": "ExecutionResult",
@@ -494,6 +504,11 @@
     "symbol": "TradePolicy",
     "role": "signature"
   },
+  "limen.backtest.account_execution": {
+    "source": "limen/backtest/account_execution.py",
+    "symbol": "account_execution",
+    "role": "signature"
+  },
   "limen.backtest.backtest_snapshot": {
     "source": "limen/backtest/backtest_snapshot.py",
     "symbol": "backtest_snapshot",
@@ -507,6 +522,21 @@
   "limen.backtest.trade_execution": {
     "source": "limen/backtest/trade_execution.py",
     "symbol": "trade_execution",
+    "role": "signature"
+  },
+  "limen.backtest.account_execution.AccountLedger": {
+    "source": "limen/backtest/account_execution.py",
+    "symbol": "AccountLedger",
+    "role": "signature"
+  },
+  "limen.backtest.account_execution.AccountPolicy": {
+    "source": "limen/backtest/account_execution.py",
+    "symbol": "AccountPolicy",
+    "role": "signature"
+  },
+  "limen.backtest.account_execution.account_execution": {
+    "source": "limen/backtest/account_execution.py",
+    "symbol": "account_execution",
     "role": "signature"
   },
   "limen.backtest.backtest_snapshot.BACKTEST_SNAPSHOT_COLUMNS": {

@@ -32,6 +32,10 @@ def _canonical_signal(value: object, policy: TradePolicy) -> float | None:
     return 0.0 if abs(signal) <= policy.flat_threshold else signal
 
 
+def whole_steps(quantity: float, step: float) -> float:
+    return math.copysign(math.floor(math.nextafter(abs(quantity) / step, math.inf)) * step, quantity)
+
+
 def _target_quantity(quantity: float, equity: float, price: float, fraction: float, policy: TradePolicy) -> float:
     if fraction == 0:
         return 0.0
@@ -50,9 +54,7 @@ def _target_quantity(quantity: float, equity: float, price: float, fraction: flo
                 candidates.append(proposed)
     if not candidates:
         raise ValueError('No affordable post-cost target quantity with a positive solution denominator')
-    step = policy.product.quantity_step
-    units = math.floor(math.nextafter(abs(candidates[0]) / step, math.inf))
-    return math.copysign(units * step, candidates[0])
+    return whole_steps(candidates[0], policy.product.quantity_step)
 
 
 @dataclass
@@ -78,14 +80,24 @@ class Account:
     funding: list[dict[str, JsonValue]] = field(default_factory=list[dict[str, JsonValue]])
     exit_armed: bool = True
     exit_closed_at_ns: int | None = None
+    # A shared balance sets these: quote currency per unit of account currency,
+    # and what the account's other instruments have earned in account currency.
+    rate: float = 1.0
+    outside: float = 0.0
+
+    def value(self, price: float) -> float:
+        marked = self.quantity * price if self.policy.product.kind == 'cash_spot' else self.quantity * (price - self.basis)
+        return self.cash + marked / self.rate + self.accrued_funding
 
     def equity(self, price: float) -> float:
-        marked = self.quantity * price if self.policy.product.kind == 'cash_spot' else self.quantity * (price - self.basis)
-        equity = self.cash + marked + self.accrued_funding
-        required = self.policy.product.maintenance_margin_fraction * abs(self.quantity) * price
+        equity = self.value(price) + self.outside
+        required = self.policy.product.maintenance_margin_fraction * abs(self.quantity) * price / self.rate
         if not math.isfinite(equity) or equity <= 0 or equity < required:
             raise ValueError(f'Nonpositive equity or maintenance margin breach: equity={equity}, quantity={self.quantity}, price={price}')
         return equity
+
+    def sized(self, price: float, fraction: float, other_costs: float = 0.0) -> float:
+        return _target_quantity(self.quantity, (self.equity(price) - other_costs) * self.rate, price, fraction, self.policy)
 
     def intent(self, target: float, time_ns: int, reason: str, distances: Mapping[str, JsonValue] | None = None) -> None:
         if self.policy.exit_rules is not None:
@@ -153,17 +165,17 @@ class Account:
             self.pending['status'] = 'no_fill'
         else:
             fill_price = price * (1 + math.copysign(self.policy.slip_bps / BPS, delta))
-            fee = abs(delta) * fill_price * self.policy.fee_bps / BPS
-            slippage = delta * (fill_price - price)
+            fee = abs(delta) * fill_price * self.policy.fee_bps / BPS / self.rate
+            slippage = delta * (fill_price - price) / self.rate
             if new_quantity != 0 and abs(delta) * fill_price < self.policy.product.min_notional:
                 self.pending['status'] = 'no_fill'
             else:
                 before = self.equity(price)
                 after = before - slippage - fee
-                if after <= 0 or self.policy.product.initial_margin_fraction * abs(new_quantity) * price > after + math.ulp(before) * 8:
+                if after <= 0 or self.policy.product.initial_margin_fraction * abs(new_quantity) * price / self.rate > after + math.ulp(before) * 8:
                     raise ValueError('Fill is unaffordable under collateral/cost rules')
                 if self.quantity == 0:
-                    episode: dict[str, JsonValue] = {'episode_id': f'{self.prefix}:episode:{len(self.episodes)}', 'side': 1 if new_quantity > 0 else -1, 'first_fill_ns': event.time_ns, 'anchor_price': fill_price, 'closed_at_ns': None, 'net_pnl': 0.0, 'entry_equity': before, 'exit_reason': None}
+                    episode: dict[str, JsonValue] = {'episode_id': f'{self.prefix}:episode:{len(self.episodes)}', 'side': 1 if new_quantity > 0 else -1, 'first_fill_ns': event.time_ns, 'anchor_price': fill_price, 'closed_at_ns': None, 'net_pnl': 0.0, 'entry_equity': self.value(price), 'exit_reason': None}
                     if self.policy.take_profit_bps_column or self.policy.stop_loss_bps_column:
                         episode.update({name: self.pending.get(name) for name in ('take_profit_bps', 'stop_loss_bps')})
                     self.episode = episode
@@ -171,12 +183,12 @@ class Account:
                 if self.episode is None:
                     raise ValueError('Nonzero inventory has no episode')
                 if self.policy.product.kind == 'cash_spot':
-                    self.cash -= delta * fill_price + fee
-                    if self.cash < -math.ulp(before) * 8:
+                    self.cash -= delta * fill_price / self.rate + fee
+                    if self.cash + self.outside < -math.ulp(before) * 8:
                         raise ValueError('Cash spot fill would require borrowing')
                 else:
                     reducing = self.quantity != 0 and delta * self.quantity < 0
-                    realized = min(abs(delta), abs(self.quantity)) * math.copysign(1.0, self.quantity) * (fill_price - self.basis) if reducing else 0.0
+                    realized = min(abs(delta), abs(self.quantity)) * math.copysign(1.0, self.quantity) * (fill_price - self.basis) / self.rate if reducing else 0.0
                     self.cash += realized - fee
                 if self.quantity == 0 or delta * self.quantity > 0:
                     self.basis = (abs(self.quantity) * self.basis + abs(delta) * fill_price) / abs(new_quantity)
@@ -185,7 +197,7 @@ class Account:
                 self.pending['episode_id'] = self.episode['episode_id']
                 self.fills.append({'fill_id': f'{self.prefix}:fill:{len(self.fills)}', 'intent_id': self.pending['intent_id'], 'episode_id': self.episode['episode_id'], 'time_ns': event.time_ns, 'quantity_delta': delta, 'reference_price': price, 'fill_price': fill_price, 'fee': fee, 'slippage': slippage, 'evidence_row_id': event.source_row_id})
                 self.pending['status'] = 'filled'
-                self.episode['net_pnl'] = self.equity(price) - cast(float, self.episode['entry_equity'])
+                self.episode['net_pnl'] = self.value(price) - cast(float, self.episode['entry_equity'])
                 if new_quantity == 0:
                     self.episode['closed_at_ns'] = event.time_ns
                     self.episode['exit_reason'] = self.pending['reason']
@@ -194,27 +206,28 @@ class Account:
         if self.policy.exit_rules is not None and self.quantity == 0:
             self.exit_armed, self.exit_closed_at_ns = False, event.time_ns
 
+    def close_opposite(self, price: float, event: ExecutionEvent) -> None:
+        pending = self.pending
+        if pending is None or cast(float, pending['target']) * self.quantity >= 0:
+            return
+        self.fill(0.0, price, event)
+        self.pending = None
+        self.intent(cast(float, pending['target']), event.time_ns, cast(str, pending['reason']), {name: pending[name] for name in ('take_profit_bps', 'stop_loss_bps') if name in pending})
+        self.ready_at_ns = event.time_ns
+
     def reconcile(self, price: float, event: ExecutionEvent, *, exits_only: bool = False) -> None:
         while self.pending is not None and event.time_ns >= self.ready_at_ns:
             if exits_only and self.pending['reason'] == 'signal':
                 break
-            target = cast(float, self.pending['target'])
-            if target * self.quantity < 0:
-                opposite, distances = target, dict(self.pending)
-                self.fill(0.0, price, event)
-                self.pending = None
-                self.intent(opposite, event.time_ns, 'signal', {name: distances[name] for name in ('take_profit_bps', 'stop_loss_bps') if name in distances})
-                self.ready_at_ns = event.time_ns
-            if self.pending is None:
-                raise ValueError('Reconciliation lost its pending intent')
-            quantity = _target_quantity(self.quantity, self.equity(price), price, cast(float, self.pending['target']), self.policy)
-            self.fill(quantity, price, event)
+            self.close_opposite(price, event)
+            self.fill(self.sized(price, cast(float, self.pending['target'])), price, event)
             self.pending, self.queued_signal = self.queued_signal, None
             if self.pending is not None:
                 self.ready_at_ns = cast(int, self.pending['requested_at_ns']) + round(self.policy.execution_lag_seconds * NANOSECONDS)
 
     def record(self, time_ns: int, price: float, event_id: str, signal_sample: bool) -> None:
-        equity = self.equity(price)
+        _ = self.equity(price)
+        equity = self.value(price)
         if self.episode is not None:
             self.episode['net_pnl'] = equity - cast(float, self.episode['entry_equity'])
         self.states.append({'event_id': event_id, 'time_ns': time_ns, 'cash': self.cash, 'accrued_funding': self.accrued_funding, 'quantity': self.quantity, 'basis': self.basis, 'equity': equity, 'last_signal': self.last_signal, 'pending_intent_id': None if self.pending is None else self.pending['intent_id'], 'episode_id': None if self.episode is None else self.episode['episode_id'], 'forced_exit_latched': self.latched, 'signal_sample': signal_sample})
@@ -246,16 +259,19 @@ def _barrier_price(account: Account, observation: dict[str, object], event: Exec
     return None
 
 
+def drawdown(states: pl.DataFrame, initial: float) -> float:
+    return float(states.select((pl.col('equity') / pl.max_horizontal(pl.col('equity').cum_max(), pl.lit(initial)) - 1).min()).item())
+
+
 def _metrics(account: Account, initial: float, states: pl.DataFrame) -> dict[str, float]:
     ending = float(states['equity'][-1])
-    drawdown = float(states.select((pl.col('equity') / pl.max_horizontal(pl.col('equity').cum_max(), pl.lit(initial)) - 1).min()).item())
     samples = states.filter(pl.col('signal_sample'))
     sample_exposures = samples['absolute_exposure']
     completed = [row for row in account.episodes if row['closed_at_ns'] is not None]
     fees = sum(cast(float, row['fee']) for row in account.fills)
     slip = sum(cast(float, row['slippage']) for row in account.fills)
     funding = sum(cast(float, row['recognized_delta']) for row in account.funding)
-    return {'total_return': ending / initial - 1, 'ending_equity': ending, 'max_drawdown': drawdown, 'net_pnl': ending - initial, 'gross_pnl': ending - initial + fees + slip - funding, 'fees': fees, 'slippage': slip, 'funding_pnl': funding, 'completed_trades': float(len(completed)), 'open_trades': float(len(account.episodes) - len(completed)), 'episode_win_rate': sum(cast(float, row['net_pnl']) > 0 for row in completed) / len(completed) if completed else 0.0, 'avg_absolute_exposure': sum(sample_exposures) / samples.height if samples.height else 0.0}
+    return {'total_return': ending / initial - 1, 'ending_equity': ending, 'max_drawdown': drawdown(states, initial), 'net_pnl': ending - initial, 'gross_pnl': ending - initial + fees + slip - funding, 'fees': fees, 'slippage': slip, 'funding_pnl': funding, 'completed_trades': float(len(completed)), 'open_trades': float(len(account.episodes) - len(completed)), 'episode_win_rate': sum(cast(float, row['net_pnl']) > 0 for row in completed) / len(completed) if completed else 0.0, 'avg_absolute_exposure': sum(sample_exposures) / samples.height if samples.height else 0.0}
 
 
 def _fund(account: Account, adapter: FundingAdapter, row: dict[str, object], start: int, end: int, price: float, kind: str) -> None:
@@ -267,11 +283,11 @@ def _fund(account: Account, adapter: FundingAdapter, row: dict[str, object], sta
     if row['valuation_price'] is None and kind != 'cash_settlement' and (policy.valuation != 'execution_proxy' or policy.approximation == 'recorded_exact'):
         raise ValueError('Funding requires its recorded valuation under the declared valuation policy')
     valuation = price if row['valuation_price'] is None else finite_number(row['valuation_price'], 'funding valuation')
-    context = FundingContext(f'{row["event_id"]}:{start}:{end}', start, end, cast(Literal['payment', 'accrual', 'cash_settlement'], kind), account.accrued_funding, account.quantity, valuation, finite_number(row['rate_decimal'], 'funding rate'), finite_number(row['rate_basis_seconds'], 'rate basis'), policy.mechanism, policy.currency)
+    context = FundingContext(f'{row["event_id"]}:{start}:{end}', start, end, cast(Literal['payment', 'accrual', 'cash_settlement'], kind), account.accrued_funding * account.rate, account.quantity, valuation, finite_number(row['rate_decimal'], 'funding rate'), finite_number(row['rate_basis_seconds'], 'rate basis'), policy.mechanism, policy.currency)
     flow = adapter(context, params=policy.params)
     if flow.event_id != context.event_id or flow.time_ns != end or flow.currency != policy.currency:
         raise ValueError('Funding adapter changed event/currency identity')
-    recognized, cash = finite_number(flow.recognized_delta, 'funding recognition'), finite_number(flow.cash_delta, 'funding cash transfer')
+    recognized, cash = finite_number(flow.recognized_delta, 'funding recognition') / account.rate, finite_number(flow.cash_delta, 'funding cash transfer') / account.rate
     account.cash += cash
     account.accrued_funding += recognized - cash
     account.funding.append({'event_id': flow.event_id, 'episode_id': None if account.episode is None else account.episode['episode_id'], 'start_ns': start, 'end_ns': end, 'quantity': account.quantity, 'rate_decimal': context.rate_decimal, 'valuation_price': valuation, 'recognized_delta': recognized, 'cash_delta': cash, 'currency': flow.currency})
@@ -337,12 +353,15 @@ def execute_event_plan(
                 return
 
 
-def _execute_batch(
-    account: Account, plan: EventPlan, signals: Mapping[str, object] | float,
-    adapter: FundingAdapter | None, active: dict[str, object] | None,
+def observed_price(plan: EventPlan, event: ExecutionEvent) -> float:
+    row = plan.observations[str(event.source_row_id)]
+    return float(cast(float, row['open' if event.observation_phase == 'open' else 'close']))
+
+
+def observe(
+    account: Account, plan: EventPlan, adapter: FundingAdapter | None, active: dict[str, object] | None,
     previous: int, price: float, time_ns: int, group: tuple[ExecutionEvent, ...],
-) -> tuple[dict[str, object] | None, float]:
-    policy = account.policy
+) -> tuple[dict[str, object] | None, float, ExecutionEvent | None]:
     if adapter is not None:
         if active is not None and time_ns > previous:
             _fund(account, adapter, active, previous, time_ns, price, 'accrual')
@@ -356,41 +375,62 @@ def _execute_batch(
                         active = None
                 else:
                     _fund(account, adapter, row, time_ns, time_ns, price, str(row['kind']))
-    observed = [event for event in group if event.kind == 'observation']
-    for event in observed:
-        row = plan.observations[str(event.source_row_id)]
-        price = float(cast(float, row['open' if event.observation_phase == 'open' else 'close']))
-        barrier = _barrier_price(account, row, event)
+    observed = None
+    for event in group:
+        if event.kind != 'observation':
+            continue
+        observed, price = event, observed_price(plan, event)
+        barrier = _barrier_price(account, plan.observations[str(event.source_row_id)], event)
         if barrier is not None:
             reference, reason = barrier
             account.force_exit(time_ns, reason)
             account.reconcile(reference, event, exits_only=True)
+    return active, price, observed
+
+
+def _execute_batch(
+    account: Account, plan: EventPlan, signals: Mapping[str, object] | float,
+    adapter: FundingAdapter | None, active: dict[str, object] | None,
+    previous: int, price: float, time_ns: int, group: tuple[ExecutionEvent, ...],
+) -> tuple[dict[str, object] | None, float]:
+    policy = account.policy
+    active, price, observed = observe(account, plan, adapter, active, previous, price, time_ns, group)
     declared = any(event.kind in ('signal', 'timer') and not event.event_id.startswith('end:') for event in group)
     if declared and account.episode is not None and policy.max_holding_seconds is not None and time_ns >= cast(int, account.episode['first_fill_ns']) + round(policy.max_holding_seconds * NANOSECONDS):
         account.force_exit(time_ns, 'time_stop')
     for event in group:
         if event.kind == 'signal':
             account.accept_signal(signals[str(event.source_row_id)] if isinstance(signals, Mapping) else signals, time_ns)
-    if observed:
-        account.reconcile(price, observed[-1])
+    if observed is not None:
+        account.reconcile(price, observed)
     return active, price
 
 
-def trade_execution(inputs: TradeInputs, policy: TradePolicy) -> TradeLedger:
+def funding_source(inputs: TradeInputs, policy: TradePolicy) -> FundingAdapter | None:
     adapter = resolve_adapter(policy.funding) if policy.funding is not None else None
     if (adapter is not None) != (inputs.funding_events is not None):
         raise ValueError('Funding policy and normalized events must be supplied together')
+    return adapter
+
+
+def trade_ledger(account: Account, initial_equity: float, binding: str) -> TradeLedger:
+    policy = account.policy
+    schema = {**_STATE_SCHEMA, 'absolute_exposure': pl.Float64}
+    states = pl.concat([*account.state_blocks, _frame(account.states, schema)]) if account.state_blocks else _frame(account.states, schema)
+    prior = pl.col('equity').shift(1).fill_null(initial_equity)
+    states = states.with_columns((pl.col('equity') / prior - 1).alias('net_return'))
+    extras = {'take_profit_bps': pl.Float64, 'stop_loss_bps': pl.Float64} if policy.take_profit_bps_column or policy.stop_loss_bps_column else {}
+    return TradeLedger(states, _frame(account.intents, {**_INTENT_SCHEMA, **extras}), _frame(account.fills, _FILL_SCHEMA), _frame(account.episodes, {**_EPISODE_SCHEMA, **extras}), _frame(account.funding, _FUNDING_SCHEMA), _metrics(account, initial_equity, states), binding)
+
+
+def trade_execution(inputs: TradeInputs, policy: TradePolicy) -> TradeLedger:
+    adapter = funding_source(inputs, policy)
     plan = event_plan(inputs, policy)
     binding = contract_digest(export_trade_contract(policy, inputs)) if policy.exit_rules is not None else plan.binding
     account = Account(policy, inputs.initial_equity, binding[:16])
     signals = {str(row['row_id']): row if policy.take_profit_bps_column or policy.stop_loss_bps_column or policy.exit_rules is not None else row['target'] for row in inputs.signals.iter_rows(named=True)}
     execute_event_plan(account, plan, signals, inputs.partition_start_ns, inputs.partition_end_ns, adapter)
-    schema = {**_STATE_SCHEMA, 'absolute_exposure': pl.Float64}
-    states = pl.concat([*account.state_blocks, _frame(account.states, schema)]) if account.state_blocks else _frame(account.states, schema)
-    prior = pl.col('equity').shift(1).fill_null(inputs.initial_equity)
-    states = states.with_columns((pl.col('equity') / prior - 1).alias('net_return'))
-    extras = {'take_profit_bps': pl.Float64, 'stop_loss_bps': pl.Float64} if policy.take_profit_bps_column or policy.stop_loss_bps_column else {}
-    return TradeLedger(states, _frame(account.intents, {**_INTENT_SCHEMA, **extras}), _frame(account.fills, _FILL_SCHEMA), _frame(account.episodes, {**_EPISODE_SCHEMA, **extras}), _frame(account.funding, _FUNDING_SCHEMA), _metrics(account, inputs.initial_equity, states), binding)
+    return trade_ledger(account, inputs.initial_equity, binding)
 
 
 __all__ = ['trade_execution']

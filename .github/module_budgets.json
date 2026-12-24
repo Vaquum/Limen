@@ -459,6 +459,7 @@
   "limen/log/_snapshot_backtest_round.py": 180,
   "limen/backtest/trade_contract.py": 260,
   "limen/backtest/execution_events.py": 180,
+  "limen/backtest/account_execution.py": 340,
   "limen/backtest/trade_execution.py": 450,
   "limen/backtest/funding_adapter.py": 260,
   "limen/backtest/funding_presets.py": 100,
