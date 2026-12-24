@@ -105,10 +105,9 @@ class _Book:
     def step(self, time_ns: int, rows: _Rows) -> None:
         self.observe(time_ns, rows)
         # Checked before anything trades, so that an order cannot hide what the new prices did.
-        equity = self.solvent(time_ns)
+        equity, margin = self.solvent(time_ns), math.fsum(self.margins().values())
         ended = [item for item, _ in rows if item.inputs.partition_end_ns == time_ns < self.end_ns]
         closing = [item for item in ended if item.account.quantity != 0]
-        margin = math.fsum(self.margins().values()) if closing else 0.0
         for item in closing:
             self.require_prices(item, time_ns)
             item.account.force_exit(time_ns, 'delisted')
@@ -125,12 +124,12 @@ class _Book:
             self.convert(time_ns)
             self.trade(due, time_ns)
         if due or closing:
-            self.trade_legs(time_ns)
+            self.trade_legs(time_ns, [*due, *closing])
             if any(item.account.last_fill_ns == time_ns for item in due):
                 self.check_gross(time_ns, due)
                 self.check_margin(time_ns)
-            elif closing:
-                # A delisting is no order. It stops the run only if the legs it leaves alone need margin that is not there.
+            else:
+                # A delisting and the leg of an unfilled order stop the run only if they need margin that is not there.
                 self.check_margin(time_ns, margin)
             equity = self.solvent(time_ns)
         self.record(time_ns, rows, equity)
@@ -179,7 +178,7 @@ class _Book:
             else:
                 item.account.fill(quantity, item.price, event)
                 item.account.pending = None
-        if item.name in self.policy.against and item.account.last_fill_ns == time_ns:
+        if item.name in self.policy.against:
             leg = self.items[self.policy.against[item.name]]
             item.leg = -item.exposure * leg.account.rate / leg.price
 
@@ -236,10 +235,10 @@ class _Book:
             total += max(sum(leg.costs(change + step)), sum(leg.costs(change - step)))
         return total
 
-    def trade_legs(self, time_ns: int) -> None:
+    def trade_legs(self, time_ns: int, ordered: list[_Instrument]) -> None:
         for name, held in self.legs.items():
-            # A leg that was too small to trade waits for the next of these fills, which come with a price for its contract.
-            if all(item.account.last_fill_ns != time_ns for item in held):
+            # A leg that was too small to trade waits for the next of these orders, which come with a price for its contract.
+            if not any(item in ordered for item in held):
                 continue
             leg = self.items[name]
             quantity = whole_steps(math.fsum(item.leg for item in held), leg.product.quantity_step)

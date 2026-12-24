@@ -287,7 +287,16 @@ def test_a_leg_closes_when_the_other_side_is_too_small_to_trade():
     assert [result.ledgers[name].states['quantity'][-1] for name in ('A', 'BTC')] == [0.0, 0.0]
 
 
-def test_a_leg_too_small_to_trade_waits_for_the_next_fill_of_its_positions():
+def test_an_order_resets_the_leg_of_a_position_too_close_to_its_target_to_trade():
+    # By hour 24 the position is worth a little more BTC than its leg, and less than its minimum size away from the new target.
+    result = account_execution(*account({'A': {0: 0.5, 24: 0.503}}, options={'A': {'min_notional': 1000.0}}))
+    position, legs = result.ledgers['A'], result.ledgers['BTC']
+    assert position.intents['status'].to_list() == ['filled', 'no_fill']
+    assert legs.fills['time_ns'].to_list() == [START, START + 24 * HOUR]
+    assert legs.states['quantity'][-1] == pytest.approx(-position.states['quantity'][-1] * price('A', 24) / price('BTC', 24), rel=0, abs=1e-11)
+
+
+def test_a_leg_too_small_to_trade_waits_for_the_next_order_of_its_positions():
     # At hour 20 the leg is worth more than its minimum size, but only E trades then and BTC has no price.
     weights = {'A': {0: 0.3, 40: 0.35}, 'E': {20: 0.1}}
     gap = ~pl.col('start_ns').is_between(START + 19 * HOUR, START + 20 * HOUR)
@@ -323,8 +332,10 @@ def test_an_order_too_small_to_trade_excuses_no_other_position():
 
 def test_a_delisting_stops_the_run_only_if_the_legs_it_leaves_need_more_margin():
     moment = START + BARS['D'].height * HOUR
-    # Price moves have carried this book above its limit. Nobody ordered the close of D, and it cannot make that worse.
-    drifted = account_execution(*account({'A': {0: -0.5}, 'B': {0: 0.45}, 'D': {0: 0.05}}))
+    # Price moves have carried this book above its limit. The close of D cannot make that worse, and the order for E is too small to trade.
+    weights = {'A': {0: -0.5}, 'B': {0: 0.45}, 'D': {0: 0.05}, 'E': {BARS['D'].height: 0.001}}
+    drifted = account_execution(*account(weights, options={'E': {'min_notional': 1.0}}))
+    assert drifted.ledgers['E'].intents['status'].to_list() == ['no_fill']
     assert drifted.equity.filter(pl.col('time_ns') == moment)['gross_exposure'].item() > 1.05
     # The legs of these two cancel until D stops. The leg of A then stands alone and needs margin of its own.
     with pytest.raises(ValueError, match=f'The positions at {moment} require 1.* BTC and the account has 0.8.*; BTC requires the most'):
