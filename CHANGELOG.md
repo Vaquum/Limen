@@ -1989,3 +1989,13 @@ Infer nullable allocation opportunity fields across all observed labels so late 
 - Publish the reviewed package, research book, and README changes prepared for 6.0.0 under an unused version after PyPI rejects the previously withdrawn 6.0.0 filename. Preserve the failed release and immutable source tags.
 - Align package, citation, editor schema, templates, and public YAML metadata to 6.0.1, and refresh the separately executed real TabPFN wheel observation.
 - Record the known withdrawn 6.0.0 and 7.0.0 filenames in the release policy.
+
+## [6.1.0] - 2026-12-25
+
+- Add `limen.backtest.account_execution`: trade several instruments from one balance counted in one currency, size every order from the equity left after the costs of the whole set, net the legs held against another contract, convert open profit at recorded prices, and enforce gross and margin limits. Return one equity path and one ledger per instrument whose profits add up to the change in shared equity.
+- Add resting limit orders to `trade_execution` through `TradeInputs.orders`: fill at the limit only when a recorded bar trades through it, charge the declared `maker_fee_bps`, cap the filled share of a bar's volume with `max_volume_share`, and close the filled quantity at a declared time.
+- Keep the holding when a target equals the exposure already held, instead of raising an error or trading one quantity step.
+- Add `limen.features.filang_pattern` behind the optional `filang` extra: answer a Filang question at every bar close, pick one of its choices with `candidate`, answer NYSE session questions from the pinned `vaquum/market_calendar`, and install the definitions a question calls. Refuse OHLC prices that need more than two decimals, and record the installed Filang version in run metadata and frozen holdouts.
+- Animate the documentation reader's search and reference panels, respect reduced motion, and return focus to the search button after closing.
+- Move the repository laws to `.github/REPOSITORY-LAW.md`, remove the Dependabot configuration, and patch the `ws` and `semver` releases used by the documentation deployment.
+- Align package, citation, editor schema, templates, and public YAML metadata to 6.1.0, and refresh the separately executed real TabPFN wheel observation.
