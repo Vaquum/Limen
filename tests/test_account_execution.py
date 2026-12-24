@@ -306,11 +306,16 @@ def test_a_leg_too_small_to_trade_waits_for_the_next_order_of_its_positions():
 
 
 def test_an_order_too_small_to_trade_does_not_breach_the_limit():
-    weights = {'A': {12: -0.5, 13: -0.4999}, 'B': {12: 0.5, 13: 0.5001}}
+    weights = {'A': {12: -0.5, 13: -0.4999, 14: -0.4998}, 'B': {12: 0.5, 13: 0.5001}}
     result = account_execution(*account(weights, against=(), options={'A': {'min_notional': 1000.0}}))
     gross = result.equity.filter(pl.col('time_ns') == START + 13 * HOUR)['gross_exposure'].item()
     assert [result.ledgers[name].intents['status'][-1] for name in weights] == ['no_fill', 'filled']
     assert 1.0 < gross < 1.0 + 1000.0 / price('BTC', 13)
+    # Its profit is converted all the same.
+    assert result.conversions['time_ns'].to_list() == [START + hour * HOUR for hour in (13, 14)]
+    # The margin excuses nothing, so at a fraction of 1.0 the same book has to keep some cash.
+    with pytest.raises(ValueError, match=f'The positions at {START + 13 * HOUR} require 1.0.* BTC and the account has'):
+        account_execution(*account(weights, against=(), margin=1.0, options={'A': {'min_notional': 1000.0}}))
 
 
 @pytest.mark.parametrize(('weights', 'margin', 'message'), [
