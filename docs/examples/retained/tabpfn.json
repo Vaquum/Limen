@@ -1,6 +1,6 @@
 {
-  "observed_at": "2026-12-24T21:27:23.707237+00:00",
-  "execution_checkout_head": "ccbc60b6a71f6965122f95b9a3f5948eedc50478",
+  "observed_at": "2026-12-24T21:52:26.655087+00:00",
+  "execution_checkout_head": "b716b40e34a0d1cf2e41500e365ddf9206f1abb8",
   "package_version": "6.0.1",
   "package_sources": {
     "__init__.py": "b5a0a6e9f55a7d6d68bb07437839d7162bee116fc1b176886633d95b23acae74",
@@ -23,7 +23,7 @@
     "backtest/_snapshot_execution.py": "61095e7ba505f2c3194abc02bf4c0563c745cb199efe4e56c070e0148c68dd36",
     "backtest/_snapshot_ledger.py": "11746e677bf32309311a00aaab656f2d4339619c16e4614e9ef8d3758701ffed",
     "backtest/_snapshot_signals.py": "74c405b0cadffcf58d703892ae1e2364a003d3d9b67b5abc2d99af358c7a7c18",
-    "backtest/account_execution.py": "fb9391335bd8869832dec88ebc008323352c7afba1692e012508e0203d09fa31",
+    "backtest/account_execution.py": "7c351669c0a6f840f8b682a1b29b02f59f862c5d2f46ba31148aa1e5edee6ced",
     "backtest/backtest_snapshot.py": "3133497e61bc0bde557464095ceac3adb191de82103c795f4d1e726559850a01",
     "backtest/execution_events.py": "2926ded6505a6ecb91dd2e300352d1d664d3217401be01120c0476a4a9aeb6fb",
     "backtest/funding_adapter.py": "db98751d05827fb2d1575ac0f659987564a7a1bec11e4bd601d0aebd5a1d9581",

@@ -61,7 +61,7 @@ class _Instrument:
     # Its own value when last converted and at its last ledger row, and the shared equity at that row.
     converted: float
     recorded: float
-    shared: float
+    shared: float = 0.0
     price: float = 0.0
     seen: ExecutionEvent | None = None
     active: dict[str, object] | None = None
@@ -104,8 +104,11 @@ class _Book:
 
     def step(self, time_ns: int, rows: _Rows) -> None:
         self.observe(time_ns, rows)
+        # Checked before anything trades, so that an order cannot hide what the new prices did.
+        equity = self.solvent(time_ns)
         ended = [item for item, _ in rows if item.inputs.partition_end_ns == time_ns < self.end_ns]
         closing = [item for item in ended if item.account.quantity != 0]
+        margin = math.fsum(self.margins().values()) if closing else 0.0
         for item in closing:
             self.require_prices(item, time_ns)
             item.account.force_exit(time_ns, 'delisted')
@@ -123,9 +126,14 @@ class _Book:
             self.trade(due, time_ns)
         if due or closing:
             self.trade_legs(time_ns)
-        if any(item.account.last_fill_ns == time_ns for item in due):
-            self.check_limits(time_ns, due)
-        self.record(time_ns, rows)
+            if any(item.account.last_fill_ns == time_ns for item in due):
+                self.check_gross(time_ns, due)
+                self.check_margin(time_ns)
+            elif closing:
+                # A delisting is no order. It stops the run only if the legs it leaves alone need margin that is not there.
+                self.check_margin(time_ns, margin)
+            equity = self.solvent(time_ns)
+        self.record(time_ns, rows, equity)
 
     def equity(self) -> float:
         profits = [item.account.value(item.price) - self.initial for item in self.items.values()]
@@ -223,13 +231,16 @@ class _Book:
         for name, held in self.legs.items():
             leg = self.items[name]
             unit = leg.price / leg.account.rate
-            change = math.fsum(-values[item.name] if item.name in values else item.leg * unit for item in held) - leg.exposure
-            # Rounding to whole steps can add up to one step to what the contract trades.
-            total += sum(leg.costs(change + math.copysign(leg.product.quantity_step * unit, change)))
+            change, step = math.fsum(-values[item.name] if item.name in values else item.leg * unit for item in held) - leg.exposure, leg.product.quantity_step * unit
+            # Rounding to whole steps can add up to one step to what the contract trades, on either side.
+            total += max(sum(leg.costs(change + step)), sum(leg.costs(change - step)))
         return total
 
     def trade_legs(self, time_ns: int) -> None:
         for name, held in self.legs.items():
+            # A leg that was too small to trade waits for the next of these fills, which come with a price for its contract.
+            if all(item.account.last_fill_ns != time_ns for item in held):
+                continue
             leg = self.items[name]
             quantity = whole_steps(math.fsum(item.leg for item in held), leg.product.quantity_step)
             if quantity != leg.account.quantity:
@@ -240,29 +251,39 @@ class _Book:
     def exposures(self) -> dict[str, float]:
         return {item.name: abs(item.exposure) for item in self.items.values() if item.name not in self.legs}
 
-    def check_limits(self, time_ns: int, due: list[_Instrument]) -> None:
+    def margins(self) -> dict[str, float]:
+        return {item.name: abs(item.exposure) * (1.0 if item.product.kind == 'cash_spot' else item.product.initial_margin_fraction) for item in self.items.values()}
+
+    def check_gross(self, time_ns: int, due: list[_Instrument]) -> None:
         equity, exposures = self.equity(), self.exposures()
         gross = math.fsum(exposures.values())
-        # An order below its minimum size leaves its position off target by less than that size.
-        unfilled = math.fsum(item.product.min_notional / item.account.rate for item in due if item.account.intents[-1]['status'] == 'no_fill')
-        if gross > (self.policy.max_gross * equity + unfilled) * (1 + _ROUNDING):
+        # An order below its minimum size can leave a position above its target. Only that part is excused.
+        unfilled = [(item.name, cast(float, item.account.intents[-1]['target'])) for item in due if item.account.intents[-1]['status'] == 'no_fill']
+        excess = math.fsum(max(0.0, exposures[name] - abs(target) * equity) for name, target in unfilled)
+        if gross > (self.policy.max_gross * equity + excess) * (1 + _ROUNDING):
             raise ValueError(f'Gross exposure {gross / equity} at {time_ns} is above the limit {self.policy.max_gross}; the largest position is {max(exposures, key=exposures.__getitem__)}')
-        margins = {item.name: abs(item.exposure) * (1.0 if item.product.kind == 'cash_spot' else item.product.initial_margin_fraction) for item in self.items.values()}
-        if math.fsum(margins.values()) > equity * (1 + _ROUNDING):
+
+    def check_margin(self, time_ns: int, allowed: float = 0.0) -> None:
+        equity, margins = self.equity(), self.margins()
+        if math.fsum(margins.values()) > max(equity, allowed) * (1 + _ROUNDING):
             raise ValueError(f'The positions at {time_ns} require {math.fsum(margins.values())} {self.policy.currency} and the account has {equity}; {max(margins, key=margins.__getitem__)} requires the most. Spot is paid in full, and a perpetual requires its initial_margin_fraction, which is 1.0 unless its ProductSpec declares the margin of the venue')
 
-    def record(self, time_ns: int, rows: _Rows) -> None:
+    def solvent(self, time_ns: int) -> float:
         equity = self.equity()
         required = math.fsum(abs(item.exposure) * item.product.maintenance_margin_fraction for item in self.items.values())
         if not math.isfinite(equity) or equity <= 0 or equity < required:
             worst = min(self.items.values(), key=lambda item: item.account.value(item.price))
             raise ValueError(f'Nonpositive shared equity or maintenance margin breach at {time_ns}: equity={equity}, required={required}; {worst.name} has lost the most')
+        return equity
+
+    def record(self, time_ns: int, rows: _Rows, equity: float) -> None:
+        before = cast(float, self.path[-1]['equity']) if self.path else self.initial
         self.path.append({'time_ns': time_ns, 'equity': equity, 'gross_exposure': math.fsum(self.exposures().values()) / equity})
         for item, group in rows:
             item.account.record(time_ns, item.price, group[-1].event_id, any(event.kind == 'signal' for event in group))
             item.account.states[-1]['absolute_exposure'] = abs(item.exposure) / equity
             value = item.account.value(item.price)
-            item.returns.append((value - item.recorded) / item.shared)
+            item.returns.append((value - item.recorded) / (item.shared if item.returns else before))
             item.recorded, item.shared = value, equity
 
     def ledger(self, item: _Instrument) -> TradeLedger:
@@ -316,7 +337,7 @@ def _open(name: str, inputs: TradeInputs, policy: TradePolicy) -> _Instrument:
         plan, adapter = event_plan(inputs, policy), funding_source(inputs, policy)
     initial = inputs.initial_equity
     targets = {str(row['row_id']): cast(object, row['target']) for row in inputs.signals.iter_rows(named=True)}
-    return _Instrument(name, inputs, plan, adapter, Account(policy, initial, plan.binding[:16]), targets, inputs.partition_start_ns, initial, initial, initial)
+    return _Instrument(name, inputs, plan, adapter, Account(policy, initial, plan.binding[:16]), targets, inputs.partition_start_ns, initial, initial)
 
 
 def _moments(items: list[_Instrument]) -> Iterator[tuple[int, _Rows]]:

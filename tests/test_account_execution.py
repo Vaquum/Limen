@@ -1,4 +1,5 @@
 import math
+import re
 from dataclasses import replace
 from pathlib import Path
 
@@ -29,7 +30,7 @@ RATES = {name: SETTLED[first:] + SETTLED[:first] for name, (_, _, first) in CONT
 FUNDING = FundingPolicy('limen.backtest.funding_adapter.funding_adapter', 'limen-funding-v1', {}, None, None, 'discrete', 28800.0, 'execution_proxy', 'USDT', 'sampled')
 
 
-def instrument(name, targets=None, *, bars=None, rates=None, observed=None, balance=1.0, step=1e-12, min_notional=0.0, margin=0.2, **options):
+def instrument(name, targets=None, *, bars=None, rates=None, observed=None, balance=1.0, step=1e-12, min_notional=0.0, margin=0.2, maintenance=0.0, **options):
     """One contract with target weights by hour; a perpetual settles every eighth hour at its opening price."""
     bars = BARS[name] if bars is None else bars
     observations = normalize_observations(bars, interval_seconds=3600)
@@ -43,7 +44,7 @@ def instrument(name, targets=None, *, bars=None, rates=None, observed=None, bala
         events = settled.with_columns(pl.Series('rate', (rates or RATES[name])[:settled.height])).filter(pl.col('time_ns') >= start).select(
             pl.format('settlement:{}', 'time_ns').alias('event_id'), pl.lit('payment').alias('kind'), 'time_ns', start_ns='time_ns', end_ns='time_ns', rate_decimal='rate', rate_basis_seconds=pl.lit(28800.0), valuation_price='open')
         sources, funding = (*sources, source_binding(events, f'{name} funding', start, end, 1, 'recorded settlements')), FUNDING
-    product = ProductSpec('cash_spot', name, name, 'BTC', step, min_notional) if name in SPOT else ProductSpec('linear_perpetual', name, name, 'USDT', step, min_notional, margin)
+    product = ProductSpec('cash_spot', name, name, 'BTC', step, min_notional) if name in SPOT else ProductSpec('linear_perpetual', name, name, 'USDT', step, min_notional, margin, maintenance)
     return TradeInputs(balance, start, end, signals, observations, events, sources), TradePolicy(product, funding=funding, **options)
 
 
@@ -152,7 +153,7 @@ def test_profits_of_mixed_books_sum_to_shared_equity(seed):
     weights = random_weights(seed, (*COINS, *SPOT, 'dollars'), gross=0.8, every=5)
     own = weights.pop('dollars')
     instruments, policy = account(weights, against=('B', 'C'), max_gross=1.5, fee_bps=10.0, options={
-        'A': {'execution_lag_seconds': 3600.0}, 'B': {'step': 1e-3, 'min_notional': 5.0}, 'E': {'step': 1e-4, 'min_notional': 1e-4},
+        'A': {'execution_lag_seconds': 3600.0}, 'B': {'step': 1e-3, 'min_notional': 5.0}, 'E': {'step': 1e-4, 'min_notional': 1e-4}, 'BTC': {'step': 1e-3, 'min_notional': 100.0},
     })
     # The contract that carries the legs also holds a position of its own, under a second name.
     instruments['dollars'] = instrument('BTC', own, fee_bps=10.0)
@@ -162,6 +163,16 @@ def test_profits_of_mixed_books_sum_to_shared_equity(seed):
     np.testing.assert_allclose(account_profit(result), result.equity['equity'] - 1.0, rtol=0, atol=1e-10)
     for name in ('net_pnl', 'gross_pnl', 'fees', 'slippage', 'funding_pnl'):
         assert sum(ledger.metrics[name] for ledger in result.ledgers.values()) == pytest.approx(result.metrics[name], rel=0, abs=1e-10)
+
+
+def test_returns_of_the_instruments_add_up_to_the_return_of_the_account():
+    # B starts on the third day and trades at its first price, when the balance is no longer the opening one.
+    late = {'B': {'observed': pl.col('start_ns') >= START + 48 * HOUR}}
+    result = account_execution(*account(random_weights(3, COINS), options=late))
+    assert result.ledgers['B'].fills['time_ns'][0] == START + 48 * HOUR
+    path = result.equity.select('time_ns')
+    returns = [path.join(ledger.states.select('time_ns', 'net_return'), on='time_ns', how='left')['net_return'].fill_null(0.0).to_numpy() for ledger in result.ledgers.values()]
+    np.testing.assert_allclose(np.sum(returns, axis=0), result.equity['net_return'], rtol=0, atol=1e-12)
 
 
 def test_a_contract_holds_its_own_position_under_a_second_name():
@@ -210,6 +221,20 @@ def test_orders_are_sized_from_the_equity_left_after_the_whole_set():
     after = 1.0 - sum(row['fee'] + row['slippage'] for row in first)
     assert [row['quantity_delta'] * row['reference_price'] for row in first] == pytest.approx([after / 2, after / 2], rel=1e-9)
     assert result.equity['equity'][0] == pytest.approx(after, rel=0, abs=1e-12)
+
+
+@pytest.mark.parametrize('seed', [0, 2])
+def test_a_book_is_sized_when_its_legs_cancel(seed):
+    # Half of the balance long and half short leaves the leg contract, in steps of 0.001 BTC, next to nothing to trade.
+    rng, weights, last = np.random.default_rng(seed), {name: {} for name in COINS}, 56
+    for hour in range(0, last + 1, 4):
+        long, short = rng.integers(1, 50, 2).tolist()
+        for name, percent in zip(rng.permutation(COINS).tolist(), (long, 50 - long, -short, short - 50), strict=True):
+            weights[name][hour] = percent / 100
+    result = account_execution(*account(weights, options={'BTC': {'step': 1e-3}}, fee_bps=5.0, slip_bps=5.0))
+    now = pl.col('time_ns') == START + last * HOUR
+    values = [result.ledgers[name].states.filter(now)['quantity'].item() * price(name, last) / price('BTC', last) for name in COINS]
+    assert values == pytest.approx([weights[name][last] * result.equity.filter(now)['equity'].item() for name in COINS], rel=0, abs=1e-5)
 
 
 def test_legs_trade_once_at_the_net_of_all_positions():
@@ -262,6 +287,15 @@ def test_a_leg_closes_when_the_other_side_is_too_small_to_trade():
     assert [result.ledgers[name].states['quantity'][-1] for name in ('A', 'BTC')] == [0.0, 0.0]
 
 
+def test_a_leg_too_small_to_trade_waits_for_the_next_fill_of_its_positions():
+    # At hour 20 the leg is worth more than its minimum size, but only E trades then and BTC has no price.
+    weights = {'A': {0: 0.3, 40: 0.35}, 'E': {20: 0.1}}
+    gap = ~pl.col('start_ns').is_between(START + 19 * HOUR, START + 20 * HOUR)
+    legs = account_execution(*account(weights, options={'BTC': {'min_notional': 0.303 * price('BTC', 0), 'observed': gap}})).ledgers['BTC']
+    assert legs.intents.select('requested_at_ns', 'status').rows() == [(START, 'no_fill'), (START + 40 * HOUR, 'filled')]
+    assert legs.fills['reference_price'].to_list() == [price('BTC', 40)]
+
+
 def test_an_order_too_small_to_trade_does_not_breach_the_limit():
     weights = {'A': {12: -0.5, 13: -0.4999}, 'B': {12: 0.5, 13: 0.5001}}
     result = account_execution(*account(weights, against=(), options={'A': {'min_notional': 1000.0}}))
@@ -278,6 +312,34 @@ def test_an_order_too_small_to_trade_does_not_breach_the_limit():
 def test_limits_stop_the_run(weights, margin, message):
     with pytest.raises(ValueError, match=message):
         account_execution(*account(weights, margin=margin))
+
+
+def test_an_order_too_small_to_trade_excuses_no_other_position():
+    # A stays flat, so it leaves nothing above its target. B and E alone are 1% above the limit.
+    weights = {'A': {0: 0.02}, 'B': {0: 0.6}, 'E': {0: 0.41}}
+    with pytest.raises(ValueError, match=f'Gross exposure 1.00.* at {START} is above the limit 1.0; the largest position is B'):
+        account_execution(*account(weights, against=(), options={'A': {'min_notional': 1000.0}}))
+
+
+def test_a_delisting_stops_the_run_only_if_the_legs_it_leaves_need_more_margin():
+    moment = START + BARS['D'].height * HOUR
+    # Price moves have carried this book above its limit. Nobody ordered the close of D, and it cannot make that worse.
+    drifted = account_execution(*account({'A': {0: -0.5}, 'B': {0: 0.45}, 'D': {0: 0.05}}))
+    assert drifted.equity.filter(pl.col('time_ns') == moment)['gross_exposure'].item() > 1.05
+    # The legs of these two cancel until D stops. The leg of A then stands alone and needs margin of its own.
+    with pytest.raises(ValueError, match=f'The positions at {moment} require 1.* BTC and the account has 0.8.*; BTC requires the most'):
+        account_execution(*account({'A': {0: -0.9}, 'D': {0: 0.9}}, max_gross=2.0, options={'BTC': {'margin': 0.9}}))
+
+
+def test_orders_do_not_hide_a_breach_of_the_maintenance_margin():
+    def run(closing):
+        return account_execution(*account({'A': {0: -1.0, **closing}, 'B': {0: 1.0, **closing}}, max_gross=2.0, margin=0.4, maintenance=0.35))
+
+    with pytest.raises(ValueError, match='maintenance margin breach at') as breach:
+        run({})
+    hour = (int(re.findall(r'at (\d+)', str(breach.value))[0]) - START) // HOUR
+    with pytest.raises(ValueError, match=re.escape(str(breach.value))):
+        run({hour: 0.0})
 
 
 def test_costs_too_high_to_size_stop_the_run():
