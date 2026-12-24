@@ -32,6 +32,8 @@ def freeze(inputs: object, policy: object, research_id: str,
            conditions: object, benchmark: object) -> dict[str, object]:
     if not isinstance(inputs, TradeInputs) or not isinstance(policy, TradePolicy) or not isinstance(benchmark, pl.DataFrame):
         raise TypeError('CostCandidate requires TradeInputs, TradePolicy and a benchmark DataFrame')
+    if inputs.orders is not None:
+        raise ValueError('A cost comparison does not take limit orders: its calibration covers market orders')
     name = history.text(research_id, 'research_id')
     if ':' not in name:
         raise ValueError('research_id must be namespaced')

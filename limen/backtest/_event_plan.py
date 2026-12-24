@@ -3,6 +3,7 @@ from dataclasses import dataclass, replace
 from threading import Lock
 from typing import cast
 
+from limen.backtest._limit_orders import validate_orders
 from limen.backtest.execution_events import OBSERVATION_COLUMNS, SIGNAL_COLUMNS, source_execution_events, validate_initial, validate_signal_barriers
 from limen.backtest.trade_contract import ExecutionEvent, TradeInputs, TradePolicy, contract_digest, export_trade_contract, json_value, source_binding
 
@@ -39,6 +40,7 @@ def _plan_key(inputs: TradeInputs, policy: TradePolicy) -> str:
         'signals': source_binding(inputs.signals.select('row_id', 'available_at_ns'), '', 0, 0, 1, '').checksum,
         'signal_schema': str(inputs.signals.schema),
         'funding': None if inputs.funding_events is None else source_binding(inputs.funding_events, '', 0, 0, 1, '').checksum,
+        'orders': None if inputs.orders is None else source_binding(inputs.orders, '', 0, 0, 1, '').checksum,
     })
 
 
@@ -47,6 +49,7 @@ def event_plan(inputs: TradeInputs, policy: TradePolicy, *, cache: bool = True) 
     validate_exits(inputs, policy)
     validate_initial(inputs)
     validate_signal_barriers(inputs, policy)
+    validate_orders(inputs, policy)
     if set(OBSERVATION_COLUMNS) - set(inputs.observations.columns) or set(SIGNAL_COLUMNS) - set(inputs.signals.columns):
         _ = source_execution_events(inputs, policy, include_timers=False)
     key = _plan_key(inputs, policy) if cache else None

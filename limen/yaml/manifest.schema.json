@@ -3,7 +3,7 @@
   "title": "Limen experiment manifest",
   "description": "Portable structure only. Native Limen admission owns executable references, parameter identity, data evidence and scientific compatibility.",
   "x-limen-package-version": "6.0.1",
-  "x-limen-contract-inventory-sha256": "f72822e8ed3c5b138b020f72e6e3db088810fb78e7afe37d6e6b5f5779d28162",
+  "x-limen-contract-inventory-sha256": "f54e1810512cb239f897134e37bfa8743a90d62b7b9103431fb201b524f76237",
   "type": "object",
   "properties": {
     "schema_version": {

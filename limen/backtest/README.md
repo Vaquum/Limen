@@ -27,6 +27,7 @@ Signal generation and operational account management belong to their respective 
 | `limen.backtest.funding` | Validated funding observations and event cash flows | Uses the declared funding clocks and product |
 | `limen.backtest.observed_costs` | Recorded retrospective cost calibration and stress comparisons | Python Research; requires the pinned calibration and benchmark |
 | `trade_execution` | Signed exposure with actual fill costs and persistent episodes | Accepts `TradeInputs` and `TradePolicy` with a `ProductSpec` |
+| `TradeInputs.orders` | Limit orders that rest until the market trades through them | A table that `trade_execution` fills from recorded bars; [contract](../../docs/Backtest.md#resting-limit-orders) |
 | `account_execution` | Several instruments traded from one shared balance | Accepts one such pair per instrument and an `AccountPolicy`; [contract](../../docs/Backtest.md#several-instruments-from-one-shared-balance) |
 
 The package root exports `backtest_snapshot`, `long_flat_strategy`, `ExecutionResult`, `trade_execution`, `TradeInputs`, `TradePolicy`, `ProductSpec`, `account_execution`, `AccountPolicy` and `AccountLedger`.
@@ -44,6 +45,7 @@ The package root exports `backtest_snapshot`, `long_flat_strategy`, `ExecutionRe
 | `long_flat_strategy.py` | Default long-only execution model |
 | `short_flat_strategy.py` | Explicit constant-notional short/flat snapshot model |
 | `trade_contract.py` / `trade_execution.py` | Product, policy, event fills and inventory ledger |
+| `_limit_orders.py` | Checks, fills, expiry and scheduled closes of resting limit orders |
 | `account_execution.py` | Shared balance, sizing, currency conversion and limits across instruments |
 | `funding.py` / `funding_presets.py` | Funding records and declared venue conventions |
 | `observed_costs.py` | Cost calibration, dispositions and stress reports |
@@ -61,6 +63,7 @@ backtest/
 ├── _event_plan.py
 ├── _exit_evidence.py
 ├── _explicit_exit_strategy.py
+├── _limit_orders.py
 ├── _long_flat_tp_sl.py
 ├── _rule_exit_state.py
 ├── _snapshot_execution.py

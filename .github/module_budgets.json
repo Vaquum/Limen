@@ -507,6 +507,7 @@
   "limen/sfd/rule_based/common_strategies.py": 180,
   "limen/backtest/_event_plan.py": 100,
   "limen/backtest/_event_clock.py": 80,
+  "limen/backtest/_limit_orders.py": 200,
   "limen/utils/_computation_cache.py": 160,
   "limen/utils/_line_arrays.py": 80,
   "limen/experiment/_family_evidence.py": 300,
