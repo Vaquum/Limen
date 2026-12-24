@@ -17,12 +17,17 @@ PredictionMode: TypeAlias = Literal['binary', 'target_exposure']
 RULE_VERSION = 'limen-trade-v1'
 BPS = 10000.0
 NANOSECONDS = 1000000000
+EXIT_SETTINGS = ('take_profit_bps', 'stop_loss_bps', 'take_profit_bps_column', 'stop_loss_bps_column', 'max_holding_seconds', 'timer_interval_seconds', 'exit_rules')
 
 
 def finite_number(value: object, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         raise ValueError(f'{name} must be a finite number')
     return float(value)
+
+
+def step_count(quantity: float, step: float) -> int:
+    return math.floor(math.nextafter(abs(quantity) / step, math.inf))
 
 
 @dataclass(frozen=True)
@@ -111,6 +116,8 @@ class TradePolicy:
     source_interval_seconds: float | None = None
     source_timestamp_role: Literal['start', 'end'] | None = None
     exit_rules: Mapping[str, JsonValue] | None = None
+    maker_fee_bps: float | None = None
+    max_volume_share: float | None = None
 
     def __post_init__(self) -> None:
         if self.exit_rules is not None:
@@ -145,6 +152,10 @@ class TradePolicy:
         if self.source_timestamp_role not in (None, 'start', 'end') or (self.source_timestamp_role == 'end' and self.source_interval_seconds is None):
             raise ValueError('End-stamped source requires its declared interval')
         _ = finite_number(self.timer_phase_utc_seconds, 'timer phase')
+        if self.maker_fee_bps is not None and finite_number(self.maker_fee_bps, 'maker_fee_bps') < 0:
+            raise ValueError('maker_fee_bps must be nonnegative')
+        if self.max_volume_share is not None and not 0 < finite_number(self.max_volume_share, 'max_volume_share') <= 1:
+            raise ValueError('max_volume_share must be in (0, 1]')
         if self.funding is not None and (self.product.kind != 'linear_perpetual' or self.funding.currency != self.product.quote_currency):
             raise ValueError('Funding requires a linear perpetual in the declared quote currency')
 
@@ -158,6 +169,7 @@ class TradeInputs:
     observations: pl.DataFrame
     funding_events: pl.DataFrame | None
     sources: tuple[SourceBinding, ...]
+    orders: pl.DataFrame | None = None
 
 
 @dataclass(frozen=True)
@@ -189,7 +201,7 @@ def json_value(value: object) -> JsonValue:
             raise ValueError('Nonfinite contract value')
         return value
     if is_dataclass(value) and not isinstance(value, type):
-        omitted: set[str] = {'take_profit_bps_column', 'stop_loss_bps_column', 'barrier_spec', 'source_interval_seconds', 'source_timestamp_role', 'exit_rules'} if isinstance(value, TradePolicy) else set()
+        omitted: set[str] = {'take_profit_bps_column', 'stop_loss_bps_column', 'barrier_spec', 'source_interval_seconds', 'source_timestamp_role', 'exit_rules', 'maker_fee_bps', 'max_volume_share'} if isinstance(value, TradePolicy) else set()
         return {field.name: json_value(getattr(value, field.name)) for field in fields(value) if field.name not in omitted or getattr(value, field.name) is not None}
     if isinstance(value, Mapping):
         mapping = cast(Mapping[object, object], value)
@@ -271,6 +283,9 @@ def export_trade_contract(policy: TradePolicy, inputs: TradeInputs) -> dict[str,
     if policy.exit_rules is not None:
         evidence = cast(Callable[[pl.DataFrame], dict[str, JsonValue]], vars(import_module('limen.backtest._exit_evidence'))['evidence'])
         result['exit_evidence_digest'] = contract_digest(evidence(inputs.signals))
+    if inputs.orders is not None:
+        rows = source_binding(inputs.orders, 'limit_orders', inputs.partition_start_ns, inputs.partition_end_ns, 1, 'declared_before_the_run')
+        result['orders'] = {'rows': json_value(rows), 'fill': 'limit_price_once_traded_through_in_a_whole_bar', 'priority': 'nearest_to_open', 'close': 'equal_parts_at_first_price_after_wait'}
     return result
 
 

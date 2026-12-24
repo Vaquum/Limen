@@ -16,6 +16,8 @@ import polars as pl
 from limen.backtest.trade_contract import FundingPolicy, JsonValue, ProductSpec, SourceBinding, TradeInputs, TradePolicy
 
 _RECORDS = (TradeInputs, TradePolicy, ProductSpec, SourceBinding, FundingPolicy)
+# Later additions to those records. Unset, they stay out of the identity, so recorded digests keep their value.
+_ADDED = ('orders', 'maker_fee_bps', 'max_volume_share')
 _PRIMITIVES = (pl.Boolean, pl.String, pl.Int8, pl.Int16, pl.Int32, pl.Int64,
                pl.UInt8, pl.UInt16, pl.UInt32, pl.UInt64, pl.Float32, pl.Float64)
 
@@ -89,7 +91,8 @@ def _node(value: object, active: set[int]) -> JsonValue:
             record = cast(TradeInputs | TradePolicy | ProductSpec | SourceBinding | FundingPolicy, value)
             name = type(record).__module__ + '.' + type(record).__qualname__
             return ['record', name, [[field.name, _node(getattr(record, field.name), active)]
-                                     for field in dataclasses.fields(record)]]
+                                     for field in dataclasses.fields(record)
+                                     if field.name not in _ADDED or getattr(record, field.name) is not None]]
         raise TypeError(f'Unsupported canonical value: {type(value).__name__}')
     finally:
         active.remove(identity)

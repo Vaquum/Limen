@@ -9,8 +9,9 @@ import polars as pl
 
 from limen.backtest._event_clock import clock_batches
 from limen.backtest._event_plan import EventPlan, event_plan
+from limen.backtest._limit_orders import FILL_COLUMNS, INTENT_COLUMNS, OrderBook
 from limen.backtest.funding_adapter import FundingAdapter, FundingContext, resolve_adapter
-from limen.backtest.trade_contract import BPS, NANOSECONDS, ExecutionEvent, JsonValue, TradeInputs, TradeLedger, TradePolicy, contract_digest, export_trade_contract, finite_number
+from limen.backtest.trade_contract import BPS, NANOSECONDS, ExecutionEvent, JsonValue, TradeInputs, TradeLedger, TradePolicy, contract_digest, export_trade_contract, finite_number, step_count
 
 _STATE_SCHEMA = {'event_id': pl.String, 'time_ns': pl.Int64, 'cash': pl.Float64, 'accrued_funding': pl.Float64, 'quantity': pl.Float64, 'basis': pl.Float64, 'equity': pl.Float64, 'last_signal': pl.Float64, 'pending_intent_id': pl.String, 'episode_id': pl.String, 'forced_exit_latched': pl.Boolean, 'signal_sample': pl.Boolean}
 _INTENT_SCHEMA = {'intent_id': pl.String, 'episode_id': pl.String, 'requested_at_ns': pl.Int64, 'target': pl.Float64, 'reason': pl.String, 'status': pl.String}
@@ -33,7 +34,7 @@ def _canonical_signal(value: object, policy: TradePolicy) -> float | None:
 
 
 def whole_steps(quantity: float, step: float) -> float:
-    return math.copysign(math.floor(math.nextafter(abs(quantity) / step, math.inf)) * step, quantity)
+    return math.copysign(step_count(quantity, step) * step, quantity)
 
 
 def _target_quantity(quantity: float, equity: float, price: float, fraction: float, policy: TradePolicy) -> float:
@@ -80,6 +81,7 @@ class Account:
     # and what the account's other instruments have earned in account currency.
     rate: float = 1.0
     outside: float = 0.0
+    orders: OrderBook | None = None
 
     def value(self, price: float) -> float:
         marked = self.quantity * price if self.policy.product.kind == 'cash_spot' else self.quantity * (price - self.basis)
@@ -160,15 +162,20 @@ class Account:
         if delta == 0:
             self.pending['status'] = 'no_fill'
         else:
-            fill_price = price * (1 + math.copysign(self.policy.slip_bps / BPS, delta))
-            fee = abs(delta) * fill_price * self.policy.fee_bps / BPS / self.rate
+            resting = self.pending.get('order_type') == 'limit'
+            slip_bps, fee_bps = (0.0, cast(float, self.policy.maker_fee_bps)) if resting else (self.policy.slip_bps, self.policy.fee_bps)
+            fill_price = price * (1 + math.copysign(slip_bps / BPS, delta))
+            fee = abs(delta) * fill_price * fee_bps / BPS / self.rate
             slippage = delta * (fill_price - price) / self.rate
-            if new_quantity != 0 and abs(delta) * fill_price < self.policy.product.min_notional:
+            # An order meets the minimum size when it is placed, and its parts are free of it.
+            if self.orders is None and new_quantity != 0 and abs(delta) * fill_price < self.policy.product.min_notional:
                 self.pending['status'] = 'no_fill'
             else:
                 before = self.equity(price)
                 after = before - slippage - fee
-                if after <= 0 or self.policy.product.initial_margin_fraction * abs(new_quantity) * price / self.rate > after + math.ulp(before) * 8:
+                # Closing part of a lot frees margin, so it is allowed even when the rest is above it.
+                opening = self.orders is None or abs(new_quantity) > abs(self.quantity)
+                if after <= 0 or (opening and self.policy.product.initial_margin_fraction * abs(new_quantity) * price / self.rate > after + math.ulp(before) * 8):
                     raise ValueError('Fill is unaffordable under collateral/cost rules')
                 if self.quantity == 0:
                     episode: dict[str, JsonValue] = {'episode_id': f'{self.prefix}:episode:{len(self.episodes)}', 'side': 1 if new_quantity > 0 else -1, 'first_fill_ns': event.time_ns, 'anchor_price': fill_price, 'closed_at_ns': None, 'net_pnl': 0.0, 'entry_equity': self.value(price), 'exit_reason': None}
@@ -191,7 +198,7 @@ class Account:
                 self.quantity = new_quantity
                 self.last_fill_ns = event.time_ns
                 self.pending['episode_id'] = self.episode['episode_id']
-                self.fills.append({'fill_id': f'{self.prefix}:fill:{len(self.fills)}', 'intent_id': self.pending['intent_id'], 'episode_id': self.episode['episode_id'], 'time_ns': event.time_ns, 'quantity_delta': delta, 'reference_price': price, 'fill_price': fill_price, 'fee': fee, 'slippage': slippage, 'evidence_row_id': event.source_row_id})
+                self.fills.append({'fill_id': f'{self.prefix}:fill:{len(self.fills)}', 'intent_id': self.pending['intent_id'], 'episode_id': self.episode['episode_id'], 'time_ns': event.time_ns, 'quantity_delta': delta, 'reference_price': price, 'fill_price': fill_price, 'fee': fee, 'slippage': slippage, 'evidence_row_id': event.source_row_id, **{name: self.pending[name] for name in FILL_COLUMNS if name in self.pending}})
                 self.pending['status'] = 'filled'
                 self.episode['net_pnl'] = self.value(price) - cast(float, self.episode['entry_equity'])
                 if new_quantity == 0:
@@ -261,7 +268,7 @@ def drawdown(states: pl.DataFrame, initial: float) -> float:
 
 def _metrics(account: Account, initial: float, states: pl.DataFrame) -> dict[str, float]:
     ending = float(states['equity'][-1])
-    samples = states.filter(pl.col('signal_sample'))
+    samples = states if account.orders is not None else states.filter(pl.col('signal_sample'))
     sample_exposures = samples['absolute_exposure']
     completed = [row for row in account.episodes if row['closed_at_ns'] is not None]
     fees = sum(cast(float, row['fee']) for row in account.fills)
@@ -347,6 +354,8 @@ def execute_event_plan(
                 _ = account.equity(price)
             if stop_at_close and account.episodes and account.episode is None:
                 return
+    if account.orders is not None:
+        account.orders.place(account, price, end + 1)
 
 
 def observed_price(plan: EventPlan, event: ExecutionEvent) -> float:
@@ -381,6 +390,8 @@ def observe(
             reference, reason = barrier
             account.force_exit(time_ns, reason)
             account.reconcile(reference, event, exits_only=True)
+        if account.orders is not None and event.observation_phase == 'close':
+            account.orders.match(account, plan.observations[str(event.source_row_id)], event)
     return active, price, observed
 
 
@@ -390,6 +401,8 @@ def _execute_batch(
     previous: int, price: float, time_ns: int, group: tuple[ExecutionEvent, ...],
 ) -> tuple[dict[str, object] | None, float]:
     policy = account.policy
+    if account.orders is not None:
+        account.orders.place(account, price, time_ns)
     active, price, observed = observe(account, plan, adapter, active, previous, price, time_ns, group)
     declared = any(event.kind in ('signal', 'timer') and not event.event_id.startswith('end:') for event in group)
     if declared and account.episode is not None and policy.max_holding_seconds is not None and time_ns >= cast(int, account.episode['first_fill_ns']) + round(policy.max_holding_seconds * NANOSECONDS):
@@ -399,6 +412,8 @@ def _execute_batch(
             account.accept_signal(signals[str(event.source_row_id)] if isinstance(signals, Mapping) else signals, time_ns)
     if observed is not None:
         account.reconcile(price, observed)
+        if account.orders is not None:
+            account.orders.close(account, price, observed)
     return active, price
 
 
@@ -416,14 +431,15 @@ def trade_ledger(account: Account, initial_equity: float, binding: str) -> Trade
     prior = pl.col('equity').shift(1).fill_null(initial_equity)
     states = states.with_columns((pl.col('equity') / prior - 1).alias('net_return'))
     extras = {'take_profit_bps': pl.Float64, 'stop_loss_bps': pl.Float64} if policy.take_profit_bps_column or policy.stop_loss_bps_column else {}
-    return TradeLedger(states, _frame(account.intents, {**_INTENT_SCHEMA, **extras}), _frame(account.fills, _FILL_SCHEMA), _frame(account.episodes, {**_EPISODE_SCHEMA, **extras}), _frame(account.funding, _FUNDING_SCHEMA), _metrics(account, initial_equity, states), binding)
+    intents, fills = ({}, {}) if account.orders is None else (INTENT_COLUMNS, FILL_COLUMNS)
+    return TradeLedger(states, _frame(account.intents, {**_INTENT_SCHEMA, **extras, **intents}), _frame(account.fills, {**_FILL_SCHEMA, **fills}), _frame(account.episodes, {**_EPISODE_SCHEMA, **extras}), _frame(account.funding, _FUNDING_SCHEMA), _metrics(account, initial_equity, states), binding)
 
 
 def trade_execution(inputs: TradeInputs, policy: TradePolicy) -> TradeLedger:
     adapter = funding_source(inputs, policy)
     plan = event_plan(inputs, policy)
     binding = contract_digest(export_trade_contract(policy, inputs)) if policy.exit_rules is not None else plan.binding
-    account = Account(policy, inputs.initial_equity, binding[:16])
+    account = Account(policy, inputs.initial_equity, binding[:16], orders=None if inputs.orders is None else OrderBook.of(inputs.orders))
     signals = {str(row['row_id']): row if policy.take_profit_bps_column or policy.stop_loss_bps_column or policy.exit_rules is not None else row['target'] for row in inputs.signals.iter_rows(named=True)}
     execute_event_plan(account, plan, signals, inputs.partition_start_ns, inputs.partition_end_ns, adapter)
     return trade_ledger(account, inputs.initial_equity, binding)

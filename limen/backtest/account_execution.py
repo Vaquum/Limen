@@ -13,10 +13,9 @@ import polars as pl
 from limen.backtest._event_clock import clock_batches
 from limen.backtest._event_plan import EventPlan, event_plan
 from limen.backtest.funding_adapter import FundingAdapter
-from limen.backtest.trade_contract import BPS, ExecutionEvent, JsonValue, ProductSpec, TradeInputs, TradeLedger, TradePolicy, contract_digest, finite_number, json_value
+from limen.backtest.trade_contract import BPS, EXIT_SETTINGS, ExecutionEvent, JsonValue, ProductSpec, TradeInputs, TradeLedger, TradePolicy, contract_digest, finite_number, json_value
 from limen.backtest.trade_execution import Account, drawdown, funding_source, observe, observed_price, trade_ledger, whole_steps
 
-_REFUSED = ('take_profit_bps', 'stop_loss_bps', 'take_profit_bps_column', 'stop_loss_bps_column', 'max_holding_seconds', 'timer_interval_seconds', 'exit_rules')
 _ROUNDING = 1e-12
 _SIZING_ROUNDS = 100
 
@@ -292,7 +291,9 @@ def _validate(instruments: Mapping[str, tuple[TradeInputs, TradePolicy]], policy
         if inputs.partition_end_ns < end_ns:
             raise ValueError(f'{name} ends before the account, which needs its price')
     for name, (inputs, trade) in instruments.items():
-        refused = [setting for setting in _REFUSED if getattr(trade, setting) is not None]
+        refused = [setting for setting in EXIT_SETTINGS if getattr(trade, setting) is not None]
+        if inputs.orders is not None:
+            refused.append('orders')
         if refused:
             raise ValueError(f'{name}: a shared account does not run {", ".join(refused)}')
         quote = trade.product.quote_currency
