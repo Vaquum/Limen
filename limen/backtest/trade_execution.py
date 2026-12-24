@@ -35,6 +35,10 @@ def _canonical_signal(value: object, policy: TradePolicy) -> float | None:
 def _target_quantity(quantity: float, equity: float, price: float, fraction: float, policy: TradePolicy) -> float:
     if fraction == 0:
         return 0.0
+    # At the held exposure, rounding can drop both solutions below or trade a stray step.
+    # 5e-13 covers that and stays below the 1e-12 shifts callers use to force a rebalance.
+    if math.isclose(fraction, quantity * price / equity, rel_tol=5e-13):
+        return quantity
     slip, fee = policy.slip_bps / BPS, policy.fee_bps / BPS
     candidates: list[float] = []
     for action in (1, -1):

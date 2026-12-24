@@ -1,4 +1,5 @@
 import math
+import random
 from dataclasses import replace
 from pathlib import Path
 
@@ -71,6 +72,57 @@ def test_signal_change_resize_preserves_episode_and_anchors():
     assert result.fills['episode_id'].n_unique() == 1
     assert result.episodes['first_fill_ns'][0] == inputs.partition_start_ns
     assert result.episodes['anchor_price'][0] == pytest.approx(p0 * 1.0005)
+
+
+def _retarget(inputs, targets):
+    return replace(inputs, signals=inputs.signals.with_columns(pl.Series('target', targets)))
+
+
+@pytest.mark.parametrize('opening,spot', ((0.43, False), (-0.85, False), (0.43, True)))
+def test_signal_for_held_exposure_records_no_fill(opening, spot):
+    inputs, policy = _case([opening, opening], spot=spot, fee_bps=10.0, slip_bps=5.0)
+    held = trade_execution(inputs, policy)
+    exposure = math.copysign(held.states['absolute_exposure'][1], opening)
+    result = trade_execution(_retarget(inputs, [opening, exposure]), policy)
+    assert result.intents['status'].to_list() == ['filled', 'no_fill']
+    assert result.fills.equals(held.fills)
+    assert result.metrics == held.metrics
+    changed = trade_execution(_retarget(inputs, [opening, exposure * (1 + 1e-9)]), policy)
+    assert changed.intents['status'].to_list() == ['filled', 'filled']
+
+
+@pytest.mark.parametrize('side,spot', ((1, False), (-1, False), (1, True)))
+def test_held_exposure_sweep_never_trades(side, spot):
+    rng = random.Random(0)
+    for _ in range(8):
+        opening = side * rng.uniform(0.1, 0.9)
+        inputs, policy = _case([opening] * 64, spot=spot, fee_bps=rng.uniform(0, 20), slip_bps=rng.uniform(0, 20))
+        held = trade_execution(inputs, policy)
+        # Exposure tracked outside the ledger differs from it by accumulated rounding.
+        for rounding in (0.0, 1e-13):
+            targets = [side * exposure * (1 + rng.uniform(-rounding, rounding)) for exposure in held.states['absolute_exposure']]
+            result = trade_execution(_retarget(inputs, [opening, *targets[1:]]), policy)
+            assert result.fills.equals(held.fills)
+            assert result.states['equity'].equals(held.states['equity'])
+
+
+@pytest.mark.parametrize('opening,spot', ((0.43, False), (-0.85, False), (0.43, True)))
+def test_shifted_held_exposure_still_trades(opening, spot):
+    inputs, policy = _case([opening, opening], spot=spot, fee_bps=10.0, slip_bps=5.0)
+    policy = replace(policy, product=replace(policy.product, quantity_step=1e-15))
+    exposure = math.copysign(trade_execution(inputs, policy).states['absolute_exposure'][1], opening)
+    for shift in (1e-12, -1e-12):
+        result = trade_execution(_retarget(inputs, [opening, exposure * (1 + shift)]), policy)
+        assert result.intents['status'].to_list() == ['filled', 'filled']
+        assert result.fills['quantity_delta'][1] * opening * shift > 0
+
+
+@pytest.mark.parametrize('side', (1, -1))
+def test_unaffordable_reduction_still_raises(side):
+    # At a 200% fee, closing one unit costs enough equity to lower the target by more than one unit.
+    inputs, policy = _case([side * 0.9, side * 0.6], fee_bps=20000.0)
+    with pytest.raises(ValueError, match='No affordable post-cost target quantity'):
+        trade_execution(inputs, policy)
 
 
 def test_reversal_closes_before_opposite_episode():
