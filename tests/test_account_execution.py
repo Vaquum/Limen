@@ -287,7 +287,16 @@ def test_a_leg_closes_when_the_other_side_is_too_small_to_trade():
     assert [result.ledgers[name].states['quantity'][-1] for name in ('A', 'BTC')] == [0.0, 0.0]
 
 
-def test_a_leg_too_small_to_trade_waits_for_the_next_fill_of_its_positions():
+def test_an_order_resets_the_leg_of_a_position_too_close_to_its_target_to_trade():
+    # By hour 24 the position is worth a little more BTC than its leg, and less than its minimum size away from the new target.
+    result = account_execution(*account({'A': {0: 0.5, 24: 0.503}}, options={'A': {'min_notional': 1000.0}}))
+    position, legs = result.ledgers['A'], result.ledgers['BTC']
+    assert position.intents['status'].to_list() == ['filled', 'no_fill']
+    assert legs.fills['time_ns'].to_list() == [START, START + 24 * HOUR]
+    assert legs.states['quantity'][-1] == pytest.approx(-position.states['quantity'][-1] * price('A', 24) / price('BTC', 24), rel=0, abs=1e-11)
+
+
+def test_a_leg_too_small_to_trade_waits_for_the_next_order_of_its_positions():
     # At hour 20 the leg is worth more than its minimum size, but only E trades then and BTC has no price.
     weights = {'A': {0: 0.3, 40: 0.35}, 'E': {20: 0.1}}
     gap = ~pl.col('start_ns').is_between(START + 19 * HOUR, START + 20 * HOUR)

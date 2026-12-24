@@ -125,8 +125,8 @@ class _Book:
             self.convert(time_ns)
             self.trade(due, time_ns)
         if due or closing:
-            self.trade_legs(time_ns)
-            if any(item.account.last_fill_ns == time_ns for item in due):
+            self.trade_legs(time_ns, [*due, *closing])
+            if due and any(item.account.last_fill_ns == time_ns for item in self.items.values() if item not in closing):
                 self.check_gross(time_ns, due)
                 self.check_margin(time_ns)
             elif closing:
@@ -179,7 +179,7 @@ class _Book:
             else:
                 item.account.fill(quantity, item.price, event)
                 item.account.pending = None
-        if item.name in self.policy.against and item.account.last_fill_ns == time_ns:
+        if item.name in self.policy.against:
             leg = self.items[self.policy.against[item.name]]
             item.leg = -item.exposure * leg.account.rate / leg.price
 
@@ -236,10 +236,10 @@ class _Book:
             total += max(sum(leg.costs(change + step)), sum(leg.costs(change - step)))
         return total
 
-    def trade_legs(self, time_ns: int) -> None:
+    def trade_legs(self, time_ns: int, ordered: list[_Instrument]) -> None:
         for name, held in self.legs.items():
-            # A leg that was too small to trade waits for the next of these fills, which come with a price for its contract.
-            if all(item.account.last_fill_ns != time_ns for item in held):
+            # A leg that was too small to trade waits for the next of these orders, which come with a price for its contract.
+            if not any(item in ordered for item in held):
                 continue
             leg = self.items[name]
             quantity = whole_steps(math.fsum(item.leg for item in held), leg.product.quantity_step)
