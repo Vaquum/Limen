@@ -81,10 +81,11 @@ class Account:
     funding: list[dict[str, JsonValue]] = field(default_factory=list[dict[str, JsonValue]])
     exit_armed: bool = True
     exit_closed_at_ns: int | None = None
-    # A shared balance sets these: quote currency per unit of account currency,
-    # and what the account's other instruments have earned in account currency.
+    # A shared balance sets these: quote currency per unit of account currency, what the account's other
+    # instruments have earned in account currency, and that it checks the initial margin of all of them together.
     rate: float = 1.0
     outside: float = 0.0
+    pooled: bool = False
     orders: OrderBook | None = None
 
     def value(self, price: float) -> float:
@@ -179,7 +180,7 @@ class Account:
                 after = before - slippage - fee
                 # Closing part of a lot frees margin, so it is allowed even when the rest is above it.
                 opening = self.orders is None or abs(new_quantity) > abs(self.quantity)
-                if after <= 0 or (opening and self.policy.product.initial_margin_fraction * abs(new_quantity) * price / self.rate > after + math.ulp(before) * 8):
+                if after <= 0 or (opening and not self.pooled and self.policy.product.initial_margin_fraction * abs(new_quantity) * price / self.rate > after + math.ulp(before) * 8):
                     raise ValueError('Fill is unaffordable under collateral/cost rules')
                 if self.quantity == 0:
                     episode: dict[str, JsonValue] = {'episode_id': f'{self.prefix}:episode:{len(self.episodes)}', 'side': 1 if new_quantity > 0 else -1, 'first_fill_ns': event.time_ns, 'anchor_price': fill_price, 'closed_at_ns': None, 'net_pnl': 0.0, 'entry_equity': self.value(price), 'exit_reason': None}

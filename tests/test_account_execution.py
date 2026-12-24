@@ -337,6 +337,10 @@ def test_a_delisting_stops_the_run_only_if_the_legs_it_leaves_need_more_margin()
     drifted = account_execution(*account(weights, options={'E': {'min_notional': 1.0}}))
     assert drifted.ledgers['E'].intents['status'].to_list() == ['no_fill']
     assert drifted.equity.filter(pl.col('time_ns') == moment)['gross_exposure'].item() > 1.05
+    # The end of C makes the leg smaller. What stays of it needs more than the equity on its own, but less margin than before.
+    lowered = account_execution(*account({'A': {0: -0.9}, 'C': {0: -0.05}}, margin=0.01, options={'BTC': {'margin': 1.0}}))
+    ended = pl.col('time_ns') == START + BARS['C'].height * HOUR
+    assert lowered.equity.filter(ended)['equity'].item() < lowered.ledgers['BTC'].states.filter(ended)['quantity'].item() < 0.9
     # The legs of these two cancel until D stops. The leg of A then stands alone and needs margin of its own.
     with pytest.raises(ValueError, match=f'The positions at {moment} require 1.* BTC and the account has 0.8.*; BTC requires the most'):
         account_execution(*account({'A': {0: -0.9}, 'D': {0: 0.9}}, max_gross=2.0, options={'BTC': {'margin': 0.9}}))

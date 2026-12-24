@@ -336,7 +336,7 @@ def _open(name: str, inputs: TradeInputs, policy: TradePolicy) -> _Instrument:
         plan, adapter = event_plan(inputs, policy), funding_source(inputs, policy)
     initial = inputs.initial_equity
     targets = {str(row['row_id']): cast(object, row['target']) for row in inputs.signals.iter_rows(named=True)}
-    return _Instrument(name, inputs, plan, adapter, Account(policy, initial, plan.binding[:16]), targets, inputs.partition_start_ns, initial, initial)
+    return _Instrument(name, inputs, plan, adapter, Account(policy, initial, plan.binding[:16], pooled=True), targets, inputs.partition_start_ns, initial, initial)
 
 
 def _moments(items: list[_Instrument]) -> Iterator[tuple[int, _Rows]]:
