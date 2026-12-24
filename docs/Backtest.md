@@ -49,7 +49,7 @@ def execution(data_dir, output):
         getattr(funded, name).write_parquet(output / ('funded-' + name + '.parquet'))
     context = {'observations': observations.to_dicts(), 'partition': [start, end], 'contract': export_trade_contract(policy, inputs)}
     funded_context = context | {'contract': export_trade_contract(funded_policy, funded_inputs)}
-    return {'metrics': dict(ledger.metrics), 'contract_digest': ledger.contract_digest, 'fills': ledger.fills.to_dicts(), 'ledger_excerpt': ledger.fills.head(8).to_dicts(), 'episodes': ledger.episodes.to_dicts(), 'context': context, 'initial_equity': 10000, 'fee_bps': 7, 'slip_bps': 3, 'source_interval_seconds': 3600, 'funded': {'metrics': dict(funded.metrics), 'contract_digest': funded.contract_digest, 'payments': funded.funding.to_dicts(), 'fills': funded.fills.to_dicts(), 'context': funded_context, 'recorded_events': history.height, 'input_sha256': HASHES[FUNDING]}}
+    return {'metrics': dict(ledger.metrics), 'contract_digest': ledger.contract_digest, 'fills': ledger.fills.to_dicts(), 'ledger_excerpt': ledger.fills.head(8).to_dicts(), 'episodes': ledger.episodes.to_dicts(), 'context': context, 'initial_equity': 10000, 'fee_bps': 7, 'slip_bps': 3, 'source_interval_seconds': 3600, 'funded': {'metrics': dict(funded.metrics), 'contract_digest': funded.contract_digest, 'payments': funded.funding.to_dicts(), 'fills': funded.fills.to_dicts(), 'context': funded_context, 'recorded_events': history.height, 'input_sha256': HASHES[FUNDING]}, 'shared_account': shared_account(inputs, funded_inputs, funding, output)}
 ```
 
 ### Compiled Research
@@ -387,7 +387,7 @@ Table 7. These concerns sit outside the snapshot contract.
 | concern | status |
 |---|---|
 | Venue-aware execution | Out of scope. |
-| Portfolio allocation | Out of scope. |
+| Portfolio allocation | Choosing weights is out of scope. A [shared account](#several-instruments-from-one-shared-balance) trades the weights a caller supplies. |
 | Short selling | Explicit constant-notional short/flat snapshots only; borrowing and margin mechanics are out of scope. |
 | Latency-aware order modeling | Out of scope. |
 
@@ -468,7 +468,7 @@ class FundingPolicy:
     calibration: Mapping[str, JsonValue] | None = None
 ```
 
-The product names and quantity rules are declarations supplied by the caller. Cash spot uses `kind='cash_spot'` and supports long/flat; linear quote-settled perpetuals support long/flat/short. Perpetual funding does not model spot borrowing. All accounting uses the declared quote currency, with no currency conversion, inverse contracts, liquidation or order-book model.
+The product names and quantity rules are declarations supplied by the caller. Cash spot uses `kind='cash_spot'` and supports long/flat; linear quote-settled perpetuals support long/flat/short. Perpetual funding does not model spot borrowing. All accounting uses the declared quote currency, with no inverse contracts, liquidation or order-book model. Only a [shared account](#several-instruments-from-one-shared-balance) converts currencies.
 
 The Compiled YAML reads the bundled `inputs/recorded-funding.parquet` directly. The bundle pins that normalization of the recorded funding events; no research driver prepares or rewrites it:
 
@@ -606,6 +606,81 @@ Equal-input numerical comparisons require absolute error at most `1e-10` with
 zero relative tolerance; schemas, identities, clocks and missing-value masks are
 unchanged. See [computation-reuse comparisons](Backtest-Benchmarks.md#backtest-computation-reuse)
 for the recorded-data measurement contract and command.
+
+## Several instruments from one shared balance
+
+`trade_execution` gives one instrument a balance of its own. `account_execution` trades several instruments from one balance, so the size of each order depends on what all of them have earned, lost and paid. Each instrument keeps the `TradeInputs` and `TradePolicy` that `trade_execution` takes, and an `AccountPolicy` declares what they share. The caller chooses the weights and calls it from Python; a Manifest does not run it.
+
+<!-- reference: backtest-accountpolicy source=limen/backtest/account_execution.py region=signature:AccountPolicy role=signature -->
+```python
+@dataclass(frozen=True)
+class AccountPolicy:
+    currency: str
+    max_gross: float = 1.0
+    against: Mapping[str, str] = field(default_factory=dict[str, str])
+    conversions: Mapping[str, str] = field(default_factory=dict[str, str])
+```
+
+<!-- reference: backtest-accountledger source=limen/backtest/account_execution.py region=signature:AccountLedger role=signature -->
+```python
+@dataclass(frozen=True)
+class AccountLedger:
+    equity: pl.DataFrame
+    ledgers: Mapping[str, TradeLedger]
+    conversions: pl.DataFrame
+    metrics: Mapping[str, float]
+    contract_digest: str
+```
+
+<!-- reference: backtest-account-execution source=limen/backtest/account_execution.py region=signature:account_execution role=signature -->
+```python
+def account_execution(instruments: Mapping[str, tuple[TradeInputs, TradePolicy]], policy: AccountPolicy) -> AccountLedger:
+    ...
+```
+
+The account below holds BTC against its own perpetual, with the recorded prices and funding of [the two execution cases](#follow-the-two-execution-cases). The long spot position comes with a *leg*, a short of the same value in the perpetual. Price moves on the two cancel out, up to one quantity step, and the account earns the funding that long positions pay, less its costs. The weights are declared for the example and are not a strategy.
+
+<!-- example: backtest-shared-account source=docs/examples/python-research/account_cases.py region=shared_account scenario=execution interface=python role=executed -->
+```python
+def shared_account(spot, perpetual, funding, output):
+    start, day = spot.partition_start_ns, 86_400 * 1_000_000_000
+    # Share of the balance held in BTC from each of these days on, declared for this example.
+    weights = {0: 0.6, 4: 0.3}
+    targets = pl.DataFrame({'row_id': [f'day {index}' for index in weights], 'available_at_ns': [start + index * day for index in weights], 'target': list(weights.values())})
+    spot_product = ProductSpec('cash_spot', 'BTCUSDT', 'BTC', 'USDT', 0.00001, 5)
+    perpetual_product = ProductSpec('linear_perpetual', 'BTCUSDT', 'BTC', 'USDT', 0.001, 5, initial_margin_fraction=0.2)
+    instruments = {
+        'spot': (replace(spot, signals=targets), TradePolicy(spot_product, fee_bps=7, slip_bps=3)),
+        'perpetual': (replace(perpetual, signals=targets.clear()), TradePolicy(perpetual_product, fee_bps=7, slip_bps=3, funding=funding)),
+    }
+    account = account_execution(instruments, AccountPolicy('USDT', against={'spot': 'perpetual'}))
+    account.equity.write_parquet(output / 'account-equity.parquet')
+    metrics = {name: ledger.metrics for name, ledger in account.ledgers.items()} | {'account': account.metrics}
+    return {'contract_digest': account.contract_digest, 'profits': [{'name': name, **values} for name, values in metrics.items()],
+            'fills': {name: ledger.fills.to_dicts() for name, ledger in account.ledgers.items()}}
+```
+
+The instruments add up to the account, here in USDT:
+
+<!-- result: backtest-shared-account-profits interface=python scenario=execution fields=shared_account.profits[].name,shared_account.profits[].gross_pnl,shared_account.profits[].fees,shared_account.profits[].slippage,shared_account.profits[].funding_pnl,shared_account.profits[].net_pnl -->
+
+A book of coins held against BTC and counted in BTC differs in its policy: `AccountPolicy('BTC', against={'ETHUSDT': 'BTCUSDT', 'SOLUSDT': 'BTCUSDT'}, conversions={'USDT': 'BTCUSDT'})`.
+
+| Subject | Rule |
+|---|---|
+| Balance | `initial_equity` is the one shared balance, in the account currency. Every instrument declares the same number. |
+| Weights | A target is a signed fraction of shared equity, from `-1` to `1`. Only a changed target trades, as in `trade_execution`: a repeated weight holds the position, so a fixed 50/50 book never rebalances. |
+| Sizing | Orders whose prices arrive at the same moment are sized together. Each position ends at its weight of the equity left after the costs of the whole set, legs included. |
+| `against` | Names the contract that carries the leg of a position. A fill sets the leg to the opposite value at the prices of that moment, and closing the position closes it. Legs in one contract are netted into one order, and both sides book their own funding. A leg contract is a linear perpetual without targets of its own. To hold a position in that contract as well, supply it a second time under another name; that position trades and pays its costs apart from the legs, and counts towards `max_gross`. |
+| `conversions` | Names the instrument whose last recorded price converts a currency into the account currency: its base is the account currency, its quote the other one. Before a set of orders trades, open profit in that currency moves into the balance and entry prices reset to the market. The net amount pays the fee and slippage of that instrument, booked in its ledger. Spot must be quoted in the account currency. |
+| `max_gross` | Limits the absolute values of all positions added up, without legs, as a fraction of shared equity. It is checked after every set of fills. Price moves between fills can carry the book above it; `gross_exposure` shows that and nothing is traded to correct it. |
+| Margin | Spot is paid in full and a perpetual requires its `initial_margin_fraction`, legs included, all from shared equity. The fraction defaults to `1.0`, so a book held against another contract declares the margin of its venue. |
+| End of trading | An instrument whose `partition_end_ns` comes before the end of the account closes at its last recorded price, with costs and the exit reason `delisted`. Missing rows never imply an end. |
+| Refused | Barriers, timers, holding limits and exit rules. |
+
+`equity` has one row per moment at which something happened, with `time_ns`, `equity`, `gross_exposure` and `net_return`. In `ledgers`, prices stay in the quote currency of the instrument and money is in the account currency. A ledger's `equity` is the starting balance plus the instrument's own profit, and its `net_return` is the change in that profit divided by shared equity. `conversions` lists every conversion with its price, amount and cost.
+
+A breached limit, a missing price or an exhausted balance stops the run with an error that names the instrument and the time. With one instrument quoted in the account currency, the ledger equals the one from `trade_execution`.
 
 ## Causal entry barriers (research only)
 

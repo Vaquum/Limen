@@ -402,13 +402,44 @@
         "source": "limen/backtest/__init__.py",
         "entry_point": "limen.backtest",
         "names": [
+          "AccountLedger",
+          "AccountPolicy",
           "ExecutionResult",
           "ProductSpec",
           "TradeInputs",
           "TradePolicy",
+          "account_execution",
           "backtest_snapshot",
           "long_flat_strategy",
           "trade_execution"
+        ],
+        "reference": "limen/backtest/README.md",
+        "interface_overrides": {
+          "AccountLedger": [
+            "python"
+          ],
+          "AccountPolicy": [
+            "python"
+          ],
+          "account_execution": [
+            "python"
+          ]
+        }
+      },
+      "limen.backtest.account_execution": {
+        "interfaces": [
+          "python"
+        ],
+        "project_context": [
+          "python/execution"
+        ],
+        "proof": "public-signature-inventory",
+        "source": "limen/backtest/account_execution.py",
+        "entry_point": "limen.backtest.account_execution",
+        "names": [
+          "AccountLedger",
+          "AccountPolicy",
+          "account_execution"
         ],
         "reference": "limen/backtest/README.md"
       },
@@ -2895,7 +2926,7 @@
       ],
       "recorded_window": "hourly: first 168 rows; recorded January 1\u20138 2024 funding",
       "test": "docs/examples/tests/test_research_examples.py::test_complete_research_scenario",
-      "assertions": "Nonempty native ledger; equity/cost reconciliation; each funding payment matches recorded rate, mark and signed quantity.",
+      "assertions": "Nonempty native ledger; equity/cost reconciliation; each funding payment matches recorded rate, mark and signed quantity. Shared account: instrument profits sum to its equity; the position has the size its weight declares at the recorded price, and its leg the opposite size.",
       "extra_tests": [
         "docs/examples/tests/test_research_integrity.py::test_execution_proof_rejects_early_and_substituted_recorded_fills"
       ]

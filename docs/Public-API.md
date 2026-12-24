@@ -94,10 +94,16 @@ Use the subject references for methodology, defaults, units, state, outputs and 
 | [`limen.UniversalExperimentLoop.interrupted`](Public-API.md#limenuniversalexperimentloopinterrupted) | `signature` | `limen/experiment/experiment_core.py` |
 | [`limen.UniversalExperimentLoop.run`](Universal-Experiment-Loop.md#run-contract) | `signature` | `limen/experiment/experiment_core.py` |
 | `limen.__version__` | `metadata` | `limen/__init__.py` |
+| [`limen.backtest.AccountLedger`](Backtest.md#several-instruments-from-one-shared-balance) | `signature` | `limen/backtest/account_execution.py` |
+| [`limen.backtest.AccountPolicy`](Backtest.md#several-instruments-from-one-shared-balance) | `signature` | `limen/backtest/account_execution.py` |
 | [`limen.backtest.ExecutionResult`](Public-API.md#limenbacktestexecutionresult) | `signature` | `limen/backtest/long_flat_strategy.py` |
 | [`limen.backtest.ProductSpec`](Backtest.md#signed-exposure-elapsed-exits-and-funding) | `signature` | `limen/backtest/trade_contract.py` |
 | [`limen.backtest.TradeInputs`](Backtest.md#signed-exposure-elapsed-exits-and-funding) | `signature` | `limen/backtest/trade_contract.py` |
 | [`limen.backtest.TradePolicy`](Backtest.md#signed-exposure-elapsed-exits-and-funding) | `signature` | `limen/backtest/trade_contract.py` |
+| [`limen.backtest.account_execution`](Backtest.md#several-instruments-from-one-shared-balance) | `signature` | `limen/backtest/account_execution.py` |
+| [`limen.backtest.account_execution.AccountLedger`](Backtest.md#several-instruments-from-one-shared-balance) | `signature` | `limen/backtest/account_execution.py` |
+| [`limen.backtest.account_execution.AccountPolicy`](Backtest.md#several-instruments-from-one-shared-balance) | `signature` | `limen/backtest/account_execution.py` |
+| [`limen.backtest.account_execution.account_execution`](Backtest.md#several-instruments-from-one-shared-balance) | `signature` | `limen/backtest/account_execution.py` |
 | [`limen.backtest.backtest_snapshot`](Backtest.md#strategy-boundary) | `signature` | `limen/backtest/backtest_snapshot.py` |
 | [`limen.backtest.backtest_snapshot.BACKTEST_SNAPSHOT_COLUMNS`](Public-API.md#limenbacktestbacktest_snapshotbacktest_snapshot_columns) | `definition` | `limen/backtest/backtest_snapshot.py` |
 | [`limen.backtest.backtest_snapshot.backtest_snapshot`](Backtest.md#strategy-boundary) | `signature` | `limen/backtest/backtest_snapshot.py` |

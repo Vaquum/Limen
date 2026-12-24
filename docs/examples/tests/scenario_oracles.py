@@ -373,6 +373,20 @@ def verify(interface, name, result, output, inputs):
             assert result['context']['contract']['policy']['execution_lag_seconds'] == 3600
             assert hashlib.sha256(json.dumps(result['context']['contract'], sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest() == result['contract_digest']
             execution_clocks(result['context'], {'fills': result['fills'], 'intents': pl.read_parquet(output / 'intents.parquet').to_dicts()}, hourly)
+            shared = result['shared_account']
+            equity = dict(pl.read_parquet(output / 'account-equity.parquet').select('time_ns', 'equity').iter_rows())
+            opens = dict(zip(times, hourly['open'], strict=True))
+            *parts, account = shared['profits']
+            assert account['net_pnl'] == equity[max(equity)] - 10000
+            for column in ('gross_pnl', 'fees', 'slippage', 'funding_pnl', 'net_pnl'):
+                assert sum(row[column] for row in parts) == pytest.approx(account[column], rel=0, abs=1e-10)
+            assert all(fill['reference_price'] == opens[fill['time_ns']] for fills in shared['fills'].values() for fill in fills)
+            for day, weight in {0: .6, 4: .3}.items():
+                time = times[0] + day * 86_400_000_000_000
+                spot, leg = (sum(fill['quantity_delta'] for fill in shared['fills'][name] if fill['time_ns'] <= time) for name in ('spot', 'perpetual'))
+                # Both are rounded to a quantity step: 0.00001 BTC of spot is worth less than 0.5 USDT.
+                assert spot * opens[time] == pytest.approx(weight * equity[time], rel=0, abs=.5)
+                assert leg == pytest.approx(-spot, rel=0, abs=1e-3)
         else:
             assert result['rounds'] == 2 and len(set(result['contracts'])) == 2
             assert len(result['ledgers']) == 2
