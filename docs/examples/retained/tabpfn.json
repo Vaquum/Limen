@@ -1,6 +1,6 @@
 {
-  "observed_at": "2026-12-24T22:23:45.429038+00:00",
-  "execution_checkout_head": "56d4b3900e778f9aff105620cf4320eb59603b44",
+  "observed_at": "2026-12-24T22:39:40.412897+00:00",
+  "execution_checkout_head": "22fe6391ce84bb4a243c2a6da69503a4ec437c53",
   "package_version": "6.0.1",
   "package_sources": {
     "__init__.py": "b5a0a6e9f55a7d6d68bb07437839d7162bee116fc1b176886633d95b23acae74",
@@ -23,7 +23,7 @@
     "backtest/_snapshot_execution.py": "61095e7ba505f2c3194abc02bf4c0563c745cb199efe4e56c070e0148c68dd36",
     "backtest/_snapshot_ledger.py": "11746e677bf32309311a00aaab656f2d4339619c16e4614e9ef8d3758701ffed",
     "backtest/_snapshot_signals.py": "74c405b0cadffcf58d703892ae1e2364a003d3d9b67b5abc2d99af358c7a7c18",
-    "backtest/account_execution.py": "44e4c5468bd92462505c1bb3adb1898ae86ed300725628f37c7f65da9aca4ccb",
+    "backtest/account_execution.py": "726bea7b9adc9589654b7b4316676127e2873a9c639f6ec07fd5a9711082500d",
     "backtest/backtest_snapshot.py": "3133497e61bc0bde557464095ceac3adb191de82103c795f4d1e726559850a01",
     "backtest/execution_events.py": "2926ded6505a6ecb91dd2e300352d1d664d3217401be01120c0476a4a9aeb6fb",
     "backtest/funding_adapter.py": "db98751d05827fb2d1575ac0f659987564a7a1bec11e4bd601d0aebd5a1d9581",
@@ -32,7 +32,7 @@
     "backtest/observed_costs.py": "1a22cf83ca5d4580442338c91e4c3fee3017702ae5312f7fc0acefebc69d2c5a",
     "backtest/short_flat_strategy.py": "25a0f4f61a6520a90c34db2e4cc2f545f69d0b0240f8fa4e11dd06a2e6826c73",
     "backtest/trade_contract.py": "3049583ee24f912463ee6e605cef356f5aaf64fbe7418e342aa791c4b1d0f831",
-    "backtest/trade_execution.py": "f926b5952ed48dc19d5022bf2e82f85394d1b214e4cd2c1821aab9063327a19d",
+    "backtest/trade_execution.py": "5f5f3fd6b5fa7e0b68dd3a6dae42ed5cc036ba905efa47c78ce8710842bc63a0",
     "calibration/__init__.py": "dc6ed39b6ef60ef78cf7ebe4810f73f1f3bfe6ea88b62b70d04d3daf9e6125f7",
     "calibration/_objective_threshold.py": "62e452708c0032bf433f1f03b15b2f146ffaf56dede6dca2504720794265c89f",
     "calibration/pipeline.py": "6024d0cd543869b26f8eb0a4bfa8b494324f59fd33d7e983bf40f147092bb2e2",

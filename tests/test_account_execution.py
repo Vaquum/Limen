@@ -306,11 +306,16 @@ def test_a_leg_too_small_to_trade_waits_for_the_next_order_of_its_positions():
 
 
 def test_an_order_too_small_to_trade_does_not_breach_the_limit():
-    weights = {'A': {12: -0.5, 13: -0.4999}, 'B': {12: 0.5, 13: 0.5001}}
+    weights = {'A': {12: -0.5, 13: -0.4999, 14: -0.4998}, 'B': {12: 0.5, 13: 0.5001}}
     result = account_execution(*account(weights, against=(), options={'A': {'min_notional': 1000.0}}))
     gross = result.equity.filter(pl.col('time_ns') == START + 13 * HOUR)['gross_exposure'].item()
     assert [result.ledgers[name].intents['status'][-1] for name in weights] == ['no_fill', 'filled']
     assert 1.0 < gross < 1.0 + 1000.0 / price('BTC', 13)
+    # Its profit is converted all the same.
+    assert result.conversions['time_ns'].to_list() == [START + hour * HOUR for hour in (13, 14)]
+    # The margin excuses nothing, so at a fraction of 1.0 the same book has to keep some cash.
+    with pytest.raises(ValueError, match=f'The positions at {START + 13 * HOUR} require 1.0.* BTC and the account has'):
+        account_execution(*account(weights, against=(), margin=1.0, options={'A': {'min_notional': 1000.0}}))
 
 
 @pytest.mark.parametrize(('weights', 'margin', 'message'), [
@@ -337,6 +342,10 @@ def test_a_delisting_stops_the_run_only_if_the_legs_it_leaves_need_more_margin()
     drifted = account_execution(*account(weights, options={'E': {'min_notional': 1.0}}))
     assert drifted.ledgers['E'].intents['status'].to_list() == ['no_fill']
     assert drifted.equity.filter(pl.col('time_ns') == moment)['gross_exposure'].item() > 1.05
+    # The end of C makes the leg smaller. What stays of it needs more than the equity on its own, but less margin than before.
+    lowered = account_execution(*account({'A': {0: -0.9}, 'C': {0: -0.05}}, margin=0.01, options={'BTC': {'margin': 1.0}}))
+    ended = pl.col('time_ns') == START + BARS['C'].height * HOUR
+    assert lowered.equity.filter(ended)['equity'].item() < lowered.ledgers['BTC'].states.filter(ended)['quantity'].item() < 0.9
     # The legs of these two cancel until D stops. The leg of A then stands alone and needs margin of its own.
     with pytest.raises(ValueError, match=f'The positions at {moment} require 1.* BTC and the account has 0.8.*; BTC requires the most'):
         account_execution(*account({'A': {0: -0.9}, 'D': {0: 0.9}}, max_gross=2.0, options={'BTC': {'margin': 0.9}}))
