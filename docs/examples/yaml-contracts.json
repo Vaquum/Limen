@@ -809,7 +809,7 @@
     "limen/backtest/_rule_exit_state.py": "b96c40eb6f6cdcc139a4b2c4fb8ea339f0e699cadc9c5db68582ba98db7613ef",
     "limen/backtest/funding_adapter.py": "db98751d05827fb2d1575ac0f659987564a7a1bec11e4bd601d0aebd5a1d9581",
     "limen/backtest/funding_presets.py": "ace67a5d1450ad8d1da0f54a5cf0437a2f5f849cb5d6dae226b8d0f9a05c06c5",
-    "limen/backtest/trade_contract.py": "c42b62d3aecdeb1a6f975216f269d1f417feb4e9fc786d821d6398e8101ebf28",
+    "limen/backtest/trade_contract.py": "3049583ee24f912463ee6e605cef356f5aaf64fbe7418e342aa791c4b1d0f831",
     "limen/cli/commands/_results_dir.py": "12bdc44dd828189673d154906ee3d52d4a1cd8e4471bf12ccde8eda333cef05a",
     "limen/experiment/_acceptance_settings.py": "3ed7312b4257b0e957e990fdd74560945567b706a82a8fb4173361fb26c88af0",
     "limen/experiment/_allocation.py": "f05da93f2512b8ce2e975090f7087bd85db8be3ef6b1fcf730e0701689801afd",

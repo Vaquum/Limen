@@ -285,7 +285,7 @@ def export_trade_contract(policy: TradePolicy, inputs: TradeInputs) -> dict[str,
         result['exit_evidence_digest'] = contract_digest(evidence(inputs.signals))
     if inputs.orders is not None:
         rows = source_binding(inputs.orders, 'limit_orders', inputs.partition_start_ns, inputs.partition_end_ns, 1, 'declared_before_the_run')
-        result['orders'] = {'rows': json_value(rows), 'fill': 'limit_price_once_traded_through_in_a_whole_bar', 'priority': 'nearest_to_open', 'close': 'equal_parts_at_first_price_after_wait'}
+        result['orders'] = {'rows': json_value(rows), 'fill': 'limit_price_once_traded_through_in_a_whole_bar', 'priority': 'best_price_first', 'close': 'equal_parts_at_first_price_after_wait'}
     return result
 
 

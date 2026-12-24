@@ -17,7 +17,7 @@ INTENT_COLUMNS = {'order_id': pl.String, 'order_type': pl.String, 'limit_price':
 FILL_COLUMNS = {'order_type': pl.String, 'limit_price': pl.Float64}
 _REQUIRED = {'order_id': pl.String, 'side': pl.String, 'limit_price': pl.Float64, 'active_at_ns': pl.Int64, 'expires_at_ns': pl.Int64, 'trade_through_bps': pl.Float64}
 _OPTIONAL = {'quantity': pl.Float64, 'equity_share': pl.Float64, 'close_after_ns': pl.List(pl.Int64)}
-_REFUSED = ('notional_rate', 'signal_change_bps', 'flat_threshold', 'execution_lag_seconds', *EXIT_SETTINGS)
+_REFUSED = ('prediction_mode', 'notional_rate', 'signal_change_bps', 'flat_threshold', 'execution_lag_seconds', 'barrier_spec', 'timer_phase_utc_seconds', *EXIT_SETTINGS)
 _SETTINGS = ('maker_fee_bps', 'max_volume_share')
 _ROUNDING = 1e-12
 
@@ -76,6 +76,12 @@ def validate_orders(inputs: TradeInputs, policy: TradePolicy) -> None:
             raise ValueError('max_volume_share requires a finite, nonnegative volume in every observation')
 
 
+def _steps(quantity: float, step: float) -> int:
+    # From 2**52 on a float is always whole, and step_count would take the next one, which is too many.
+    steps = quantity / step
+    return int(steps) if steps.is_integer() else step_count(quantity, step)
+
+
 def _complete(orders: pl.DataFrame) -> pl.DataFrame:
     return orders.with_columns(pl.lit(None, dtype=dtype).alias(name) for name, dtype in _OPTIONAL.items() if name not in orders.columns)
 
@@ -126,7 +132,7 @@ class OrderBook:
             order_id, active_ns, limit = cast(str, row['order_id']), cast(int, row['active_at_ns']), cast(float, row['limit_price'])
             side, share = 1 if row['side'] == 'buy' else -1, cast(float | None, row['equity_share'])
             quantity = cast(float, row['quantity']) if share is None else share * account.equity(price) * account.rate / (limit * (1 + share * fee))
-            size = step_count(quantity, product.quantity_step)
+            size = _steps(quantity, product.quantity_step)
             intent = _intent(account, 'order', order_id, active_ns, side * size * product.quantity_step, limit)
             if size == 0 or size * product.quantity_step * limit < product.min_notional:
                 intent['status'] = 'no_fill'
@@ -136,7 +142,9 @@ class OrderBook:
 
     def match(self, account: OrderAccount, bar: Mapping[str, object], event: ExecutionEvent) -> None:
         """Fill the orders a completed bar traded through, then expire those whose time is over."""
-        start_ns, end_ns = cast(int, bar['start_ns']), cast(int, bar['end_ns'])
+        end_ns = cast(int, bar['end_ns'])
+        # A price recorded at one moment counts as the last nanosecond before it: too early for an order that becomes active then.
+        start_ns = min(cast(int, bar['start_ns']), end_ns - 1)
         opening, high, low = (cast(float, bar[name]) for name in ('open', 'high', 'low'))
         reached: list[_Order] = []
         for order in self.resting:
@@ -146,7 +154,7 @@ class OrderBook:
                     raise ValueError(f'Order {order.order_id} at {event.time_ns}: the bar from {start_ns} to {end_ns} traded through it but lies only partly inside its life, so finer execution evidence is required')
                 reached.append(order)
         share, step = account.policy.max_volume_share, account.policy.product.quantity_step
-        left = math.inf if share is None else step_count(share * cast(float, bar['volume']), step)
+        left = math.inf if share is None else _steps(share * cast(float, bar['volume']), step)
         for order in sorted(reached, key=lambda order: order.side * (opening - order.limit)):
             steps = int(min(order.size - order.filled, left))
             if steps:
@@ -166,14 +174,22 @@ class OrderBook:
             self._trade(account, intent, steps, price, event)
             intent['filled_quantity'] = quantity
 
+    def finish(self, account: OrderAccount, price: float, end_ns: int) -> None:
+        """Note what the run ends too early for: orders just placed, and closes that no price came after."""
+        self.place(account, price, end_ns + 1)
+        while self.closes and self.closes[0][0] <= end_ns:
+            due_ns, _, steps, order_id = heapq.heappop(self.closes)
+            _ = _intent(account, 'scheduled_close', order_id, due_ns, steps * account.policy.product.quantity_step, None)
+
     def _fill(self, account: OrderAccount, order: _Order, steps: int, event: ExecutionEvent) -> None:
         self._trade(account, order.intent, order.side * steps, order.limit, event)
-        order.filled += steps
+        before, order.filled = order.filled, order.filled + steps
         order.intent['filled_quantity'] = order.side * order.filled * account.policy.product.quantity_step
         order.intent['status'] = 'filled' if order.filled == order.size else 'partly_filled'
         parts = len(order.waits)
         for index, wait in enumerate(order.waits):
-            part = steps * (index + 1) // parts - steps * index // parts
+            # The steps are dealt out from the last wait to the first, so the parts stay equal when an order fills in pieces.
+            part = (order.filled + index) // parts - (before + index) // parts
             if part:
                 heapq.heappush(self.closes, (event.time_ns + wait, next(self.sequence), -order.side * part, order.order_id))
 

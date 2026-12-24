@@ -141,6 +141,50 @@ def test_an_order_rests_until_it_expires():
     assert ledger.intents['status'].to_list() == ['expired', 'filled', 'pending', 'pending']
 
 
+def test_a_price_recorded_at_one_moment_belongs_to_the_order_that_lived_until_then():
+    # The opens alone: 54432.65 at 02:00, 54697.98 at 03:00, 53890.87 at 04:00, 53526.01 at 05:00 and 52717.99 at 06:00.
+    inputs, policy = recorded(table(order(55000.0), order(54500.0, active=2, expires=3), order(53000.0, active=5, expires=6), order(53600.0, active=3, expires=5)))
+    points = inputs.observations.with_columns(pl.col('start_ns').alias(name) for name in ('end_ns', 'available_at_ns')).with_columns(pl.col('open').alias(name) for name in ('high', 'low', 'close'))
+    inputs = replace(inputs, partition_end_ns=at(23), observations=points, sources=(source_binding(points, 'recorded opens', at(0), at(23), HOUR, 'recorded opens'),))
+    ledger = trade_execution(inputs, policy)
+    # The second bid becomes active at 02:00 with the market already below it, and that price does not fill it.
+    assert ledger.intents['status'].to_list() == ['filled', 'expired', 'filled', 'filled']
+    assert fills(ledger) == [('buy 55000.0', 2.0, 0.1, 55000.0), ('buy 53600.0', 5.0, 0.1, 53600.0), ('buy 53000.0', 6.0, 0.1, 53000.0)]
+
+
+def test_a_bar_that_opens_beyond_several_limits_fills_the_best_price_first():
+    # Hour 2 opens at 54432.65, and a hundred-thousandth of its volume is 0.076.
+    ledger = run(order(54500.0, quantity=0.05, active=2, expires=3, name='lower'), order(55000.0, quantity=0.05, active=2, expires=3, name='higher'), max_volume_share=1e-5)
+    assert fills(ledger) == [('higher', 3.0, 0.05, 55000.0), ('lower', 3.0, 0.026, 54500.0)]
+
+
+def test_an_order_that_fills_in_pieces_is_closed_in_equal_parts():
+    # A share of 2e-7 of the volume is 3 steps in hour 1, 1 in hour 2, none in hours 3 and 4, 1 in hour 5 and 4 in hour 6.
+    ledger = run(order(54000.0, quantity=0.006, expires=7, closes=(2, 4, 6)), max_volume_share=2e-7)
+    traded = [fill[1:3] for fill in fills(ledger)]
+    assert [row for row in traded if row[1] > 0] == [(2.0, 0.003), (3.0, 0.001), (6.0, 0.001), (7.0, 0.001)]
+    # Dealt out from the last wait to the first: 6, 4 and 2 hours for the first three steps, then 6, 4 and 2 again.
+    assert [row for row in traded if row[1] < 0] == [(hour, -0.001) for hour in (4.0, 6.0, 8.0, 9.0, 9.0, 10.0)]
+
+
+def test_a_close_that_no_price_comes_after_is_noted():
+    # Hour 4 is missing and the run ends within it. A third is due at 03:00, one at 04:30 and one after the run.
+    inputs, policy = recorded(table(order(55000.0, quantity=0.3, closes=(1, 2.5, 4))), hours=6)
+    bars = inputs.observations.filter(pl.col('start_ns') != at(4))
+    ledger = trade_execution(replace(inputs, partition_end_ns=at(4, 45), observations=bars, sources=(source_binding(bars, 'hour 4 left out', at(0), at(6), HOUR, 'recorded hours'),)), policy)
+    assert [(row['reason'], (row['requested_at_ns'] - MIDNIGHT) / HOUR, row['quantity'], row['filled_quantity'], row['status']) for row in ledger.intents.iter_rows(named=True)] == [
+        ('order', 1.0, 0.3, 0.3, 'filled'), ('scheduled_close', 3.0, -0.1, -0.1, 'filled'), ('scheduled_close', 4.5, -0.1, 0.0, 'pending')]
+    assert ledger.states['quantity'][-1] == pytest.approx(0.2)
+
+
+def test_sizes_in_very_fine_steps_are_not_rounded_up():
+    # The step is 2**-55, so a quarter bitcoin is 2**53 steps, where a float cannot count single steps any more.
+    bids = [order(55000.0, quantity=0.25, name='first'), order(54000.0, quantity=0.5, name='second')]
+    ledger = run(*bids, order(54600.0, side='sell', quantity=0.75, active=2, expires=3, name='offer'), step=2.0 ** -55, spot=True)
+    assert ledger.intents['filled_quantity'].to_list() == [0.25, 0.5, -0.75]
+    assert (ledger.states['quantity'][-1], ledger.metrics['open_trades']) == (0.0, 0.0)
+
+
 def test_volume_cap_is_shared_and_the_rest_keeps_resting():
     # A hundred-thousandth of the volume of hours 1 to 4 is 0.182, 0.076, 0.038 and 0.045 in whole steps.
     far, near = order(54000.0, quantity=0.2, expires=6, name='far'), order(55000.0, name='near')
@@ -149,7 +193,7 @@ def test_volume_cap_is_shared_and_the_rest_keeps_resting():
                              ('far', 4.0, 0.038, 54000.0), ('far', 5.0, 0.004, 54000.0)]
     assert ledger.intents.select('order_id', 'status', 'filled_quantity').rows() == [('far', 'filled', 0.2), ('near', 'filled', 0.1), ('last', 'expired', 0.0)]
     partly = run({**far, 'expires_at_ns': at(3), 'close_after_ns': [2 * HOUR, 4 * HOUR]}, near, max_volume_share=1e-5)
-    # Each partial fill is a lot with its own schedule: 0.082 from hour 2 and 0.076 from hour 3.
+    # Each partial fill keeps its own time: 0.082 from hour 2 and 0.076 from hour 3.
     assert partly.intents.filter(order_type='limit').select('order_id', 'status', 'filled_quantity').rows() == [('far', 'partly_filled', 0.158), ('near', 'filled', 0.1)]
     assert [fill[:3] for fill in fills(partly) if fill[2] < 0] == [('far', 4.0, -0.041), ('far', 5.0, -0.038), ('far', 6.0, -0.041), ('far', 7.0, -0.038)]
 
@@ -369,6 +413,8 @@ def test_contradictory_orders_are_named(changes, message):
     ({'notional_rate': 0.5}, 'A run with orders does not take notional_rate'),
     ({'execution_lag_seconds': 1.0}, 'A run with orders does not take execution_lag_seconds'),
     ({'stop_loss_bps': 100.0, 'max_holding_seconds': 60.0}, 'A run with orders does not take stop_loss_bps, max_holding_seconds'),
+    ({'prediction_mode': 'binary'}, 'A run with orders does not take prediction_mode'),
+    ({'barrier_spec': {}, 'timer_phase_utc_seconds': 60.0}, 'A run with orders does not take timer_phase_utc_seconds, barrier_spec'),
 ])
 def test_settings_that_do_nothing_for_orders_are_refused(options, message):
     with pytest.raises(ValueError, match=message):

@@ -359,7 +359,7 @@ def execute_event_plan(
             if stop_at_close and account.episodes and account.episode is None:
                 return
     if account.orders is not None:
-        account.orders.place(account, price, end + 1)
+        account.orders.finish(account, price, end)
 
 
 def observed_price(plan: EventPlan, event: ExecutionEvent) -> float:
