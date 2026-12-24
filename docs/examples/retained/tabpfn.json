@@ -1,6 +1,6 @@
 {
-  "observed_at": "2026-11-29T11:23:05.859525+00:00",
-  "execution_checkout_head": "e7d6fd281dbb977953d88bbf03b5f080ea8656e3",
+  "observed_at": "2026-12-24T15:33:20.927009+00:00",
+  "execution_checkout_head": "1bc0c6d5aaabbf0c48a68826b844d2b13c0f74b7",
   "package_version": "6.0.1",
   "package_sources": {
     "__init__.py": "b5a0a6e9f55a7d6d68bb07437839d7162bee116fc1b176886633d95b23acae74",
@@ -30,7 +30,7 @@
     "backtest/observed_costs.py": "1a22cf83ca5d4580442338c91e4c3fee3017702ae5312f7fc0acefebc69d2c5a",
     "backtest/short_flat_strategy.py": "25a0f4f61a6520a90c34db2e4cc2f545f69d0b0240f8fa4e11dd06a2e6826c73",
     "backtest/trade_contract.py": "5474e0058069ba07b985ceb7b307b0150bbf86ca47672fa273d42ebf7cfc13e2",
-    "backtest/trade_execution.py": "b889ca22a4b09090e9a20be4ffc9a38b3e6b83ab1b2ff502576e984a52b697a3",
+    "backtest/trade_execution.py": "7ca5fe5fc6194db0f34b0db2f9280c480b3762d474d6222ebdcdc7d3eeb5363b",
     "calibration/__init__.py": "dc6ed39b6ef60ef78cf7ebe4810f73f1f3bfe6ea88b62b70d04d3daf9e6125f7",
     "calibration/_objective_threshold.py": "62e452708c0032bf433f1f03b15b2f146ffaf56dede6dca2504720794265c89f",
     "calibration/pipeline.py": "6024d0cd543869b26f8eb0a4bfa8b494324f59fd33d7e983bf40f147092bb2e2",
