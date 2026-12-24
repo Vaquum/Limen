@@ -105,10 +105,9 @@ class _Book:
     def step(self, time_ns: int, rows: _Rows) -> None:
         self.observe(time_ns, rows)
         # Checked before anything trades, so that an order cannot hide what the new prices did.
-        equity = self.solvent(time_ns)
+        equity, margin = self.solvent(time_ns), math.fsum(self.margins().values())
         ended = [item for item, _ in rows if item.inputs.partition_end_ns == time_ns < self.end_ns]
         closing = [item for item in ended if item.account.quantity != 0]
-        margin = math.fsum(self.margins().values()) if closing else 0.0
         for item in closing:
             self.require_prices(item, time_ns)
             item.account.force_exit(time_ns, 'delisted')
@@ -126,11 +125,11 @@ class _Book:
             self.trade(due, time_ns)
         if due or closing:
             self.trade_legs(time_ns, [*due, *closing])
-            if due and any(item.account.last_fill_ns == time_ns for item in self.items.values() if item not in closing):
+            if any(item.account.last_fill_ns == time_ns for item in due):
                 self.check_gross(time_ns, due)
                 self.check_margin(time_ns)
-            elif closing:
-                # A delisting is no order. It stops the run only if the legs it leaves alone need margin that is not there.
+            else:
+                # A delisting and the leg of an unfilled order stop the run only if they need margin that is not there.
                 self.check_margin(time_ns, margin)
             equity = self.solvent(time_ns)
         self.record(time_ns, rows, equity)

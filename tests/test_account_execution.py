@@ -332,8 +332,10 @@ def test_an_order_too_small_to_trade_excuses_no_other_position():
 
 def test_a_delisting_stops_the_run_only_if_the_legs_it_leaves_need_more_margin():
     moment = START + BARS['D'].height * HOUR
-    # Price moves have carried this book above its limit. Nobody ordered the close of D, and it cannot make that worse.
-    drifted = account_execution(*account({'A': {0: -0.5}, 'B': {0: 0.45}, 'D': {0: 0.05}}))
+    # Price moves have carried this book above its limit. The close of D cannot make that worse, and the order for E is too small to trade.
+    weights = {'A': {0: -0.5}, 'B': {0: 0.45}, 'D': {0: 0.05}, 'E': {BARS['D'].height: 0.001}}
+    drifted = account_execution(*account(weights, options={'E': {'min_notional': 1.0}}))
+    assert drifted.ledgers['E'].intents['status'].to_list() == ['no_fill']
     assert drifted.equity.filter(pl.col('time_ns') == moment)['gross_exposure'].item() > 1.05
     # The legs of these two cancel until D stops. The leg of A then stands alone and needs margin of its own.
     with pytest.raises(ValueError, match=f'The positions at {moment} require 1.* BTC and the account has 0.8.*; BTC requires the most'):
