@@ -395,8 +395,6 @@ def observe(
             reference, reason = barrier
             account.force_exit(time_ns, reason)
             account.reconcile(reference, event, exits_only=True)
-        if account.orders is not None and event.observation_phase == 'close':
-            account.orders.match(account, plan.observations[str(event.source_row_id)], event)
     return active, price, observed
 
 
@@ -409,6 +407,10 @@ def _execute_batch(
     if account.orders is not None:
         account.orders.place(account, price, time_ns)
     active, price, observed = observe(account, plan, adapter, active, previous, price, time_ns, group)
+    if account.orders is not None:
+        for event in group:
+            if event.observation_phase == 'close':
+                account.orders.match(account, plan.observations[str(event.source_row_id)], event)
     declared = any(event.kind in ('signal', 'timer') and not event.event_id.startswith('end:') for event in group)
     if declared and account.episode is not None and policy.max_holding_seconds is not None and time_ns >= cast(int, account.episode['first_fill_ns']) + round(policy.max_holding_seconds * NANOSECONDS):
         account.force_exit(time_ns, 'time_stop')

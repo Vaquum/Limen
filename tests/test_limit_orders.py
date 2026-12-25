@@ -440,8 +440,9 @@ def test_orders_are_refused_where_they_are_not_supported():
         trade_execution(replace(inputs, orders=inputs.orders.with_columns(pl.col('limit_price').cast(pl.Int64))), policy)
     with pytest.raises(ValueError, match=r"unknown or wrongly typed columns \['note', 'side'\]"):
         trade_execution(replace(inputs, orders=inputs.orders.rename({'side': 'note'})), policy)
-    with pytest.raises(ValueError, match='BTCUSDT: a shared account does not run orders'):
-        account_execution({'BTCUSDT': (inputs, policy)}, AccountPolicy('USDT'))
+    leg = {'BTCUSDT': (inputs, policy), 'coin': (replace(inputs, orders=None), replace(policy, maker_fee_bps=None))}
+    with pytest.raises(ValueError, match='BTCUSDT carries the leg of coin, so it must be a linear perpetual without targets, orders or a leg of its own'):
+        account_execution(leg, AccountPolicy('USDT', against={'coin': 'BTCUSDT'}))
     with pytest.raises(ValueError, match='A cost comparison does not take limit orders'):
         freeze(inputs, policy, 'test:orders', {}, pl.DataFrame())
 
