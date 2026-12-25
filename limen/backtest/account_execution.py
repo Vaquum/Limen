@@ -10,7 +10,7 @@ import polars as pl
 from limen.backtest._account_instruments import Instrument, Rows, bar_by_bar, moments, named, open_instrument
 from limen.backtest._limit_orders import LimitOrder, OrderBook
 from limen.backtest.trade_contract import BPS, EXIT_SETTINGS, ExecutionEvent, JsonValue, TradeInputs, TradeLedger, TradePolicy, contract_digest, finite_number, json_value
-from limen.backtest.trade_execution import drawdown, observe, observed_price, trade_ledger, whole_steps
+from limen.backtest.trade_execution import drawdown, newest_price, observe, observed_price, trade_ledger, whole_steps
 
 _ROUNDING = 1e-12
 _SIZING_ROUNDS = 100
@@ -69,8 +69,8 @@ class _Book:
                 if event.kind == 'signal':
                     with named(item.name, time_ns):
                         item.account.accept_signal(item.targets[str(event.source_row_id)], time_ns)
-        due = [item for item, _ in rows if item not in ended and item.priced(time_ns) and item.account.pending is not None and time_ns >= item.account.ready_at_ns]
-        scheduled = [(item, orders) for item, orders in self.orders if orders.due(time_ns) and item.priced(time_ns) and item not in ended]
+        due = [item for item, _ in rows if item not in ended and item.priced(time_ns) and item.account.pending is not None and item.account.recorded[0] >= item.account.ready_at_ns]
+        scheduled = [(item, orders) for item, orders in self.orders if orders.due(item.account.recorded[0]) and item.priced(time_ns) and item not in ended]
         trading = [*filled, *(item for item, _ in scheduled), *due]
         if trading:
             for item in trading:
@@ -79,7 +79,7 @@ class _Book:
             for item, orders in scheduled:
                 _ = self.equity()
                 with named(item.name, time_ns):
-                    orders.close(item.account, item.price, cast(ExecutionEvent, item.seen))
+                    orders.close(item.account, item.price, cast(ExecutionEvent, item.seen), item.account.recorded[0])
                 self.set_leg(item)
             if due:
                 self.trade(due, time_ns)
@@ -158,10 +158,12 @@ class _Book:
     def observe(self, time_ns: int, rows: Rows) -> None:
         for item, group in rows:
             quote = item.product.quote_currency
-            prices = [observed_price(item.plan, event) for event in group if event.kind == 'observation']
-            if prices and self.policy.conversions.get(quote) == item.name:
+            newest = newest_price(item.account, item.plan, group)
+            if newest is not None and self.policy.conversions.get(quote) == item.name:
                 for held in self.quoted(quote):
-                    held.account.rate = prices[-1]
+                    held.account.rate = observed_price(item.plan, newest)
+            if any(event.kind == 'observation' for event in group):
+                item.arrived_ns = time_ns
         for item, group in rows:
             with named(item.name, time_ns):
                 item.active, item.price, seen = observe(item.account, item.plan, item.adapter, item.active, item.previous_ns, item.price, time_ns, group)
@@ -173,6 +175,8 @@ class _Book:
             leg = self.items[self.policy.against[item.name]]
             if not (leg.priced(time_ns) if now else leg.seen):
                 raise ValueError(f'{item.name} at {time_ns}: {leg.name} has no price {"at this moment" if now else "yet"}, so the leg cannot trade')
+            if now and leg.account.recorded[0] < item.account.recorded[0]:
+                raise ValueError(f'{item.name} at {time_ns}: the price of {leg.name} was recorded before that of {item.name}, so the leg cannot trade')
             parts.append(leg)
         for part in parts:
             quote = part.product.quote_currency

@@ -87,6 +87,8 @@ class Account:
     outside: float = 0.0
     pooled: bool = False
     orders: OrderBook | None = None
+    # When its last price was recorded, and whether it opened a bar, which is newer than the close of the bar before it.
+    recorded: tuple[float, bool] = (-math.inf, False)
 
     def value(self, price: float) -> float:
         marked = self.quantity * price if self.policy.product.kind == 'cash_spot' else self.quantity * (price - self.basis)
@@ -224,7 +226,8 @@ class Account:
         self.ready_at_ns = event.time_ns
 
     def reconcile(self, price: float, event: ExecutionEvent, *, exits_only: bool = False) -> None:
-        while self.pending is not None and event.time_ns >= self.ready_at_ns:
+        # A barrier fills at its own level. Everything else needs a price that was recorded when it was already due.
+        while self.pending is not None and (event.time_ns if exits_only else self.recorded[0]) >= self.ready_at_ns:
             if exits_only and self.pending['reason'] == 'signal':
                 break
             self.close_opposite(price, event)
@@ -368,6 +371,21 @@ def observed_price(plan: EventPlan, event: ExecutionEvent) -> float:
     return float(cast(float, row['open' if event.observation_phase == 'open' else 'close']))
 
 
+def recorded_at(plan: EventPlan, event: ExecutionEvent) -> tuple[int, bool]:
+    if event.observation_phase == 'open':
+        return event.time_ns, True
+    return cast(int, plan.observations[str(event.source_row_id)]['end_ns']), False
+
+
+def newest_price(account: Account, plan: EventPlan, group: tuple[ExecutionEvent, ...]) -> ExecutionEvent | None:
+    """The price of a moment that was recorded last, unless the account already has a newer one."""
+    newest, recorded = None, account.recorded
+    for event in group:
+        if event.kind == 'observation' and recorded_at(plan, event) >= recorded:
+            newest, recorded = event, recorded_at(plan, event)
+    return newest
+
+
 def observe(
     account: Account, plan: EventPlan, adapter: FundingAdapter | None, active: dict[str, object] | None,
     previous: int, price: float, time_ns: int, group: tuple[ExecutionEvent, ...],
@@ -385,11 +403,12 @@ def observe(
                         active = None
                 else:
                     _fund(account, adapter, row, time_ns, time_ns, price, str(row['kind']))
-    observed = None
+    observed = newest_price(account, plan, group)
+    if observed is not None:
+        price, account.recorded = observed_price(plan, observed), recorded_at(plan, observed)
     for event in group:
         if event.kind != 'observation':
             continue
-        observed, price = event, observed_price(plan, event)
         barrier = _barrier_price(account, plan.observations[str(event.source_row_id)], event)
         if barrier is not None:
             reference, reason = barrier
@@ -420,7 +439,7 @@ def _execute_batch(
     if observed is not None:
         account.reconcile(price, observed)
         if account.orders is not None:
-            account.orders.close(account, price, observed)
+            account.orders.close(account, price, observed, account.recorded[0])
     return active, price
 
 

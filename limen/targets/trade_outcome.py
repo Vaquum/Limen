@@ -3,6 +3,7 @@ from __future__ import annotations
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field, replace
 from functools import cached_property
+from itertools import accumulate
 from typing import ClassVar, Literal
 
 import polars as pl
@@ -10,7 +11,7 @@ import polars as pl
 from limen.backtest._event_plan import EventPlan, event_plan
 from limen.backtest.funding_adapter import resolve_adapter
 from limen.backtest.trade_contract import ExecutionEvent, NANOSECONDS, TradeInputs, TradePolicy, contract_digest, export_trade_contract, finite_number, source_binding
-from limen.backtest.trade_execution import Account, execute_event_plan
+from limen.backtest.trade_execution import Account, execute_event_plan, recorded_at
 
 
 @dataclass(frozen=True)
@@ -30,12 +31,23 @@ class OutcomeLabels:
 
 @dataclass(frozen=True)
 class _Timeline:
-    prices: list[int]
     signals: list[int]
     starts: list[int]
     available: list[int]
     plan: EventPlan
     candidates: dict[int, EventPlan] = field(default_factory=dict[int, EventPlan])
+
+    @cached_property
+    def prices(self) -> tuple[list[int], list[int]]:
+        """When every price was recorded, in order, and when the first of those from there on became known."""
+        prices = sorted((recorded_at(self.plan, event)[0], event.time_ns) for event in self.plan.events if event.kind == 'observation')
+        known = list(accumulate((time_ns for _, time_ns in reversed(prices)), min))
+        return [recorded_ns for recorded_ns, _ in prices], known[::-1]
+
+    def fill_ns(self, decision_ns: int) -> int | None:
+        recorded, known = self.prices
+        index = bisect_left(recorded, decision_ns)
+        return known[index] if index < len(known) else None
 
     @cached_property
     def has_accrual(self) -> bool:
@@ -48,18 +60,18 @@ def _candidate(inputs: TradeInputs, policy: TradePolicy, index: int, side: float
         return {'return': None, 'available': False, 'entry_ns': None, 'exit_ns': None, 'label_available_ns': None, 'exit_reason': None, 'unavailable_reason': 'barrier_warmup'}
     end = inputs.partition_end_ns
     if policy.max_holding_seconds is not None:
-        entry = bisect_left(timeline.prices, available + round(policy.execution_lag_seconds * NANOSECONDS))
-        if entry < len(timeline.prices):
-            deadline = timeline.prices[entry] + round(policy.max_holding_seconds * NANOSECONDS)
+        entry_ns = timeline.fill_ns(available + round(policy.execution_lag_seconds * NANOSECONDS))
+        if entry_ns is not None:
+            deadline = entry_ns + round(policy.max_holding_seconds * NANOSECONDS)
             decision = bisect_left(timeline.signals, deadline)
             decisions = timeline.signals[decision:decision + 1]
             if policy.timer_interval_seconds is not None:
                 interval, phase = round(policy.timer_interval_seconds * NANOSECONDS), round(policy.timer_phase_utc_seconds * NANOSECONDS)
                 decisions.append(phase + -(-(deadline - phase) // interval) * interval)
             if decisions:
-                exit_index = bisect_left(timeline.prices, min(decisions))
-                if exit_index < len(timeline.prices):
-                    end = min(end, timeline.prices[exit_index])
+                exit_ns = timeline.fill_ns(min(decisions))
+                if exit_ns is not None:
+                    end = min(end, exit_ns)
     first = max(0, bisect_left(timeline.available, available) - 1)
     last = bisect_right(timeline.starts, end)
     adapter = resolve_adapter(policy.funding) if policy.funding is not None else None
@@ -147,7 +159,7 @@ class TradeOutcomeTarget:
         mapping = data.select('datetime').join(inputs.signals.select('datetime', 'row_id'), on='datetime', how='left', maintain_order='left')
         policy = replace(trade_context.policy, prediction_mode='target_exposure', notional_rate=1.0)
         plan = event_plan(inputs, policy)
-        timeline = _Timeline(sorted({event.time_ns for event in plan.events if event.kind == 'observation'}), inputs.signals['available_at_ns'].to_list(), inputs.observations['start_ns'].to_list(), inputs.observations['available_at_ns'].to_list(), plan)
+        timeline = _Timeline(inputs.signals['available_at_ns'].to_list(), inputs.observations['start_ns'].to_list(), inputs.observations['available_at_ns'].to_list(), plan)
         positions = {identity: index for index, identity in enumerate(inputs.signals['row_id'])}
         results: list[dict[str, object]] = []
         for identity in mapping['row_id']:

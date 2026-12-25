@@ -136,7 +136,7 @@ def test_funded_candidate_plan_reuse_preserves_full_ledger(mechanism, case):
             assert {key: value for key, value in actual.items() if key not in omitted} == {key: value for key, value in expected_episode.items() if key not in omitted}
 
     plan = event_plan(inputs, policy)
-    timeline = _Timeline(sorted({event.time_ns for event in plan.events if event.kind == 'observation'}), inputs.signals['available_at_ns'].to_list(), inputs.observations['start_ns'].to_list(), inputs.observations['available_at_ns'].to_list(), plan)
+    timeline = _Timeline(inputs.signals['available_at_ns'].to_list(), inputs.observations['start_ns'].to_list(), inputs.observations['available_at_ns'].to_list(), plan)
     with patch.object(_Timeline, 'has_accrual', True), patch.object(module, 'execute_event_plan', side_effect=full_ledger):
         for index, identity in enumerate(inputs.signals['row_id']):
             row = {'row_id': identity}

@@ -151,7 +151,8 @@ def test_delayed_final_close_covers_its_availability_clock():
     context = prepare_trade_context(config, policy, raw, raw, {})
     for partition in context.partitions:
         assert partition.partition_end_ns == partition.observations['end_ns'][-1] + 2 * NANOSECONDS
-        signals = partition.signals.with_columns(pl.Series('target', [0.0, 0.5]))
+        # Decided when the first bar is known, so the final close is the first price recorded after it.
+        signals = partition.signals.with_columns(pl.lit(0.5).alias('target'))
         ledger = trade_execution(replace(partition, signals=signals), policy)
         assert ledger.fills['time_ns'].to_list() == [partition.partition_end_ns]
         assert ledger.fills['reference_price'][0] == partition.observations['close'][-1]

@@ -565,7 +565,7 @@ Resizes retain episode ID, first actual fill time and original barrier anchor. A
 
 ### Recorded prices and clocks
 
-`max_holding_seconds` measures elapsed UTC time from first fill. Expiry is requested at the first declared signal or timer event reaching that deadline. `timer_interval_seconds` adds checks on the UTC epoch grid with `timer_phase_utc_seconds`; timers make no predictions. Requests remain pending until a recorded admissible price arrives. End marking leaves open episodes open and charges no invented close fee.
+`max_holding_seconds` measures elapsed UTC time from first fill. Expiry is requested at the first declared signal or timer event reaching that deadline. `timer_interval_seconds` adds checks on the UTC epoch grid with `timer_phase_utc_seconds`; timers make no predictions. Requests remain pending until a price arrives that was [recorded at or after them](#prices-that-become-known-late). End marking leaves open episodes open and charges no invented close fee.
 
 `max_holding_seconds`, `timer_interval_seconds` and `max_price_gap_seconds` accept `None` to disable the control in event execution, including `null` candidates selected through a `{param}` search reference; a reference still requires explicit product metadata, and a null price-gap bound retains recorded interval/availability requirements.
 
@@ -578,6 +578,15 @@ Formed model bars become available at the maximum declared availability of their
 When all declared execution and funding source configurations are fixed, serial `UniversalExperimentLoop.run()` captures those sources lazily on first use within an invocation. Rounds and walk-forward folds consume the same captured observations. If a source configuration depends on round or context parameters, existing per-round loading remains. Instance-bound loaders, callable instances and custom parameter, preparation or model overrides retain existing loading. Direct `Manifest.prepare_data()` calls retain their existing loading; another UEL invocation captures fresh observations. Preparation, model training and `factorize` controls retain their existing behavior. Parallel mode keeps its existing source-freezing path.
 
 Equal-time order is funding on preboundary inventory, held price barriers, elapsed expiry, newly available signals, pending exits, then surviving changed sizing. `execution_lag_seconds` delays signal intents; an earlier open cannot fill a later signal.
+
+### Prices that become known late
+
+Every price has two times: when it was recorded and when it became known. An open is recorded at `start_ns` and a close at `end_ns`; `open_available_at_ns` and `available_at_ns` say when they became known. An open that is not known at `start_ns` is not used. `trade_execution` and `account_execution` follow one rule:
+
+- **A decision trades only at a price recorded at or after it.** This holds for targets after their `execution_lag_seconds`, holding limits, exit rules and scheduled closes. The fill is booked when that price becomes known. If prices are known two hours late, a target at 03:00 fills at 05:00, at the price of 03:00. If no such price becomes known before the run ends, the decision stays `pending`.
+- **An older price never replaces a newer one.** If the close of a bar becomes known after the open of the next bar, the open stays the last recorded price. The late bar still triggers barriers and fills resting limit orders, at their own levels.
+
+A leg trades together with its position, and the run stops if the last price of its contract was recorded before that of the position. Whatever is valued at the last recorded price, such as equity, a conversion or a delisted position, takes the newest price known by then. When every price is known at the moment it is recorded, the rule changes nothing.
 
 ### Funding modes
 
@@ -744,7 +753,7 @@ The market fell through three of the bids within that hour, and the other three 
 | Size | Fixed when the order becomes active, from what was known by then, and rounded down to `quantity_step`. An `equity_share` is a share of the equity at the last recorded price, with the funding booked by then, after the order's own fee. Orders reserve nothing for each other. A size of less than one step, or below `min_notional` at the limit, gives `no_fill`. |
 | Costs | A limit fill pays `maker_fee_bps`, which a run with orders must declare, and no slippage. A scheduled close pays `fee_bps` and `slip_bps`. |
 | Volume | `max_volume_share` limits what all orders together take from one bar, as a share of its recorded `volume` in the base currency. The best price goes first: the highest bid, the lowest offer, and between a bid and an offer the one nearer to the open. Of two equal ones, the order that became active first goes first. What is left of an order keeps resting until it expires. Unset, an order fills in full. |
-| Closes | A wait counts from the moment the fill is booked, and its part trades at the first recorded price from then on, as a changed target does; `0` is the end of the same bar. The parts of an order are equal to within one `quantity_step`, also when it fills in pieces: its steps are dealt out from the last wait in the list to the first, over and over. They need no minimum size. Parts that trade at the same moment do so in the order in which they were due. A part that comes due after the last recorded price stays open. |
+| Closes | A wait counts from the moment the fill is booked, and its part trades at the first price [recorded from then on](#prices-that-become-known-late), as a changed target does; `0` is the end of the same bar, if that bar is known when it ends. The parts of an order are equal to within one `quantity_step`, also when it fills in pieces: its steps are dealt out from the last wait in the list to the first, over and over. They need no minimum size. Parts that trade at the same moment do so in the order in which they were due. A part that comes due after the last recorded price stays open. |
 | Position | All orders of a run share one position. An offer that fills reduces it, and does not cancel the scheduled closes of an earlier bid. A sale of more spot than the account holds stops the run, as does a fill that takes the position above `max_exposure`, valued at the limit or, for a scheduled close, at the recorded price; the error names the order and the time. |
 | Refused | Targets, so `signals` is an empty table, and the settings that only targets use: `prediction_mode`, `notional_rate`, `signal_change_bps`, `flat_threshold`, `execution_lag_seconds`, barriers, timers, holding limits and exit rules. A [cost comparison](#recorded-execution-price-costs) refuses orders. A run without orders refuses `maker_fee_bps` and `max_volume_share`. |
 
@@ -789,7 +798,7 @@ Orders follow the rules above, and their positions the rules of the shared accou
 | Smaller positions | An order that only makes a position smaller always fills, but the leg it frees may have offset the leg of another position. The run stops if the margin is then more than the equity and more than before. |
 | Scheduled closes | A scheduled close is never refused. If an offer has sold the lot before, the close opens the other side, and the run stops if that breaks a limit. |
 | Size | An `equity_share` is a share of shared equity, with every instrument at its last recorded price. |
-| Legs and conversions | Every fill and every scheduled close sets the leg to the opposite value of the whole position at the end of the moment, as a due target does, and the run stops if the contract has no price at that moment. A position that opened inside a bar therefore has no leg until that bar ends. Other currencies are converted then as well. |
+| Legs and conversions | Every fill and every scheduled close sets the leg to the opposite value of the whole position at the end of the moment, as a due target does, and the run stops if the contract has no price at that moment, or only one recorded before the last price of the position. A position that opened inside a bar therefore has no leg until that bar ends. Other currencies are converted then as well. |
 | End of trading | The orders of the last bar still fill, and then the position closes as `delisted`. Its scheduled closes are dropped, and orders that still rest without a fill stay `pending`. |
 | Refused | Targets and orders for one instrument under the same name. Supply it a second time under another name to have both. |
 

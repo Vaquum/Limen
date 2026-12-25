@@ -38,7 +38,9 @@ class Instrument:
     recorded: float
     shared: float = 0.0
     price: float = 0.0
+    # The event of its price, and the last moment at which any of its prices arrived.
     seen: ExecutionEvent | None = None
+    arrived_ns: int | None = None
     active: dict[str, object] | None = None
     # Quantity it holds in the contract it is held against.
     leg: float = 0.0
@@ -61,7 +63,7 @@ class Instrument:
         return cast(float, cast(dict[str, JsonValue], self.account.pending)['target'])
 
     def priced(self, time_ns: int) -> bool:
-        return self.seen is not None and self.seen.time_ns == time_ns
+        return self.arrived_ns == time_ns
 
     def costs(self, change: float) -> tuple[float, float]:
         slip, fee = self.account.policy.slip_bps / BPS, self.account.policy.fee_bps / BPS
