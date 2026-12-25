@@ -188,6 +188,27 @@ def verify_resting_bids(result, output, inputs):
     assert sum(bid['profit'] for bid in result['bids']) == pytest.approx(result['metrics']['net_pnl'], rel=0, abs=1e-8)
 
 
+def verify_shared_bids(result, inputs):
+    day = pl.read_parquet(inputs / 'spot_1h_20240101_20241231.parquet').filter(pl.col('datetime').dt.date() == date(2024, 8, 5))
+    low, close, sold = day['low'][1], day['close'][1], day['open'][8] * .9995
+    held, expected = {'spot': [], 'perpetual': []}, {'spot': [], 'perpetual': []}
+    for limit in (55_000, 54_000, 53_000):
+        assert low < limit * .999
+        # 30% of 100,000 after a fee of 2 bps, in steps of 0.001. The nearest bids come first, and both markets are paid in full.
+        size = int(1000 * 30_000 / (limit * 1.00006)) * .001
+        for market, lots in held.items():
+            # The market of the bid is valued at its limit, the other one at the end of the bar.
+            values = [(quantity, price, limit if name == market else close) for name, bought in held.items() for quantity, price in bought] + [(size, limit, limit)]
+            equity = 100_000 + sum(quantity * (now - price - price * .0002) for quantity, price, now in values)
+            filled = size if sum(quantity * now for quantity, _, now in values) <= equity else 0
+            if filled:
+                lots.append((size, limit))
+            expected[market].append({'market': market, 'order_id': f'bid {limit}', 'quantity': size, 'filled_quantity': filled, 'status': 'filled' if filled else 'refused'})
+    assert result['bids'] == expected['spot'] + expected['perpetual'], 'A bid differs from what the balance carries'
+    profit = sum(quantity * (sold * .9995 - price * 1.0002) for lots in held.values() for quantity, price in lots)
+    assert result['metrics']['net_pnl'] == pytest.approx(profit, rel=0, abs=1e-8)
+
+
 def verify(interface, name, result, output, inputs):
     if name == 'search':
         if interface == 'python':
@@ -413,6 +434,7 @@ def verify(interface, name, result, output, inputs):
                 assert spot * opens[time] == pytest.approx(weight * equity[time], rel=0, abs=.5)
                 assert leg == pytest.approx(-spot, rel=0, abs=1e-3)
             verify_resting_bids(result['resting_bids'], output, inputs)
+            verify_shared_bids(result['shared_bids'], inputs)
         else:
             assert result['rounds'] == 2 and len(set(result['contracts'])) == 2
             assert len(result['ledgers']) == 2

@@ -1,20 +1,16 @@
 from __future__ import annotations
 
-import heapq
 import math
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from itertools import groupby
-from typing import TypeAlias, cast
+from typing import cast
 
 import polars as pl
 
-from limen.backtest._event_clock import clock_batches
-from limen.backtest._event_plan import EventPlan, event_plan
-from limen.backtest.funding_adapter import FundingAdapter
-from limen.backtest.trade_contract import BPS, EXIT_SETTINGS, ExecutionEvent, JsonValue, ProductSpec, TradeInputs, TradeLedger, TradePolicy, contract_digest, finite_number, json_value
-from limen.backtest.trade_execution import Account, drawdown, funding_source, observe, observed_price, trade_ledger, whole_steps
+from limen.backtest._account_instruments import Instrument, Rows, bar_by_bar, moments, named, open_instrument
+from limen.backtest._limit_orders import LimitOrder, OrderBook
+from limen.backtest.trade_contract import BPS, EXIT_SETTINGS, ExecutionEvent, JsonValue, TradeInputs, TradeLedger, TradePolicy, contract_digest, finite_number, json_value
+from limen.backtest.trade_execution import drawdown, observe, observed_price, trade_ledger, whole_steps
 
 _ROUNDING = 1e-12
 _SIZING_ROUNDS = 100
@@ -41,71 +37,27 @@ class AccountLedger:
     contract_digest: str
 
 
-@contextmanager
-def _at(name: str, time_ns: int) -> Iterator[None]:
-    try:
-        yield
-    except ValueError as error:
-        raise ValueError(f'{name} at {time_ns}: {error}') from error
-
-
-@dataclass(eq=False)
-class _Instrument:
-    name: str
-    inputs: TradeInputs
-    plan: EventPlan
-    adapter: FundingAdapter | None
-    account: Account
-    targets: dict[str, object]
-    previous_ns: int
-    # Its own value when last converted and at its last ledger row, and the shared equity at that row.
-    converted: float
-    recorded: float
-    shared: float = 0.0
-    price: float = 0.0
-    seen: ExecutionEvent | None = None
-    active: dict[str, object] | None = None
-    # Quantity it holds in the contract it is held against.
-    leg: float = 0.0
-    returns: list[float] = field(default_factory=list[float])
-
-    @property
-    def product(self) -> ProductSpec:
-        return self.account.policy.product
-
-    @property
-    def exposure(self) -> float:
-        return self.account.quantity * self.price / self.account.rate
-
-    @property
-    def target(self) -> float:
-        return cast(float, cast(dict[str, JsonValue], self.account.pending)['target'])
-
-    def priced(self, time_ns: int) -> bool:
-        return self.seen is not None and self.seen.time_ns == time_ns
-
-    def costs(self, change: float) -> tuple[float, float]:
-        slip, fee = self.account.policy.slip_bps / BPS, self.account.policy.fee_bps / BPS
-        return abs(change) * (1 + math.copysign(slip, change)) * fee, abs(change) * slip
-
-
-_Rows: TypeAlias = list[tuple[_Instrument, tuple[ExecutionEvent, ...]]]
-
-
 @dataclass(eq=False)
 class _Book:
     policy: AccountPolicy
     initial: float
     end_ns: int
-    items: dict[str, _Instrument]
-    legs: dict[str, list[_Instrument]]
+    items: dict[str, Instrument]
+    legs: dict[str, list[Instrument]]
+    orders: list[tuple[Instrument, OrderBook]]
     path: list[dict[str, JsonValue]] = field(default_factory=list[dict[str, JsonValue]])
     conversions: list[dict[str, JsonValue]] = field(default_factory=list[dict[str, JsonValue]])
 
-    def step(self, time_ns: int, rows: _Rows) -> None:
-        self.observe(time_ns, rows)
-        # Checked before anything trades, so that an order cannot hide what the new prices did.
-        equity, margin = self.solvent(time_ns), math.fsum(self.margins().values())
+    def step(self, time_ns: int, rows: Rows) -> None:
+        self.place(time_ns)
+        filled: list[Instrument] = []
+        for part in bar_by_bar(rows) if self.orders else (rows,):
+            self.observe(time_ns, part)
+            filled.extend(self.match(time_ns, part))
+        for item in filled:
+            self.set_leg(item)
+        # Checked before anything trades at these prices, so that a trade cannot hide what they did.
+        equity, needed = self.solvent(time_ns), self.needed()
         ended = [item for item, _ in rows if item.inputs.partition_end_ns == time_ns < self.end_ns]
         closing = [item for item in ended if item.account.quantity != 0]
         for item in closing:
@@ -115,24 +67,83 @@ class _Book:
         for item, group in rows:
             for event in group:
                 if event.kind == 'signal':
-                    with _at(item.name, time_ns):
+                    with named(item.name, time_ns):
                         item.account.accept_signal(item.targets[str(event.source_row_id)], time_ns)
         due = [item for item, _ in rows if item not in ended and item.priced(time_ns) and item.account.pending is not None and time_ns >= item.account.ready_at_ns]
-        if due:
-            for item in due:
+        scheduled = [(item, orders) for item, orders in self.orders if orders.due(time_ns) and item.priced(time_ns) and item not in ended]
+        trading = [*filled, *(item for item, _ in scheduled), *due]
+        if trading:
+            for item in trading:
                 self.require_prices(item, time_ns)
             self.convert(time_ns)
-            self.trade(due, time_ns)
-        if due or closing:
-            self.trade_legs(time_ns, [*due, *closing])
-            if any(item.account.last_fill_ns == time_ns for item in due):
-                self.check_gross(time_ns, due)
-                self.check_margin(time_ns)
-            else:
-                # A delisting and the leg of an unfilled order stop the run only if they need margin that is not there.
-                self.check_margin(time_ns, margin)
+            for item, orders in scheduled:
+                _ = self.equity()
+                with named(item.name, time_ns):
+                    orders.close(item.account, item.price, cast(ExecutionEvent, item.seen))
+                self.set_leg(item)
+            if due:
+                self.trade(due, time_ns)
+        if trading or closing:
+            self.trade_legs(time_ns, [*trading, *closing])
+            # Where no target fills, the run stops only if the book now needs more than there is and than it did.
+            gross, margin = (0.0, 0.0) if any(item.account.last_fill_ns == time_ns for item in due) else needed
+            self.check_gross(time_ns, due, gross)
+            self.check_margin(time_ns, self.equity(), self.margins({}), margin)
             equity = self.solvent(time_ns)
         self.record(time_ns, rows, equity)
+
+    def place(self, before_ns: int) -> None:
+        for item, orders in self.orders:
+            if orders.starts(before_ns):
+                self.require_prices(item, before_ns, now=False)
+                with named(item.name, before_ns):
+                    orders.place(item.account, item.price, before_ns)
+
+    def match(self, time_ns: int, rows: Rows) -> list[Instrument]:
+        """Fill the orders that completed bars traded through, the nearest to the open of its bar first, or refuse those the account cannot carry."""
+        line: list[tuple[float, Instrument, OrderBook, LimitOrder, ExecutionEvent]] = []
+        for item, orders, event in [(item, item.account.orders, event) for item, group in rows for event in group if item.account.orders is not None and event.observation_phase == 'close']:
+            with named(item.name, time_ns):
+                reached = orders.reach(item.account, item.plan.observations[str(event.source_row_id)], event)
+            line.extend((distance, item, orders, order, event) for distance, order in reached)
+        # Limits at the same distance count as equal, whatever their rounding errors.
+        nearest, equal = -math.inf, dict[float, float]()
+        for distance in sorted(row[0] for row in line):
+            nearest = equal[distance] = nearest if distance <= nearest + _ROUNDING else distance
+        filled: list[Instrument] = []
+        for _, item, orders, order, event in sorted(line, key=lambda row: equal[row[0]]):
+            steps = orders.steps(order)
+            if steps and self.carries(item, orders.position, order.side * steps, order.limit, time_ns):
+                with named(item.name, time_ns):
+                    orders.fill(item.account, order, steps, event)
+                self.set_leg(item)
+                filled.append(item)
+            elif steps:
+                orders.refuse(order)
+        return filled
+
+    def carries(self, item: Instrument, position: int, change: int, price: float, time_ns: int) -> bool:
+        """Whether the account can hold what a fill at this price leaves, with every leg at what its positions then ask for."""
+        if item.product.kind == 'cash_spot' and position + change < 0:
+            return True  # Its fill stops the run.
+        account, unit = item.account, item.product.quantity_step * price / item.account.rate
+        before, after = ({item.name: steps * unit} for steps in (position, position + change))
+        _ = self.equity()
+        fee = abs(change) * unit * cast(float, account.policy.maker_fee_bps) / BPS
+        left, margins = account.value(price) + account.outside - fee - self.leg_costs(after), self.margins({**after, **self.leg_values(after)})
+        if position * change < 0 and abs(change) <= abs(position):
+            # A position that only becomes smaller is never refused, but it can leave the leg of another one alone.
+            self.check_margin(time_ns, left, margins, math.fsum(self.margins({**before, **self.leg_values(before)}).values()))
+            return True
+        exposures = {**self.exposures(), item.name: abs(after[item.name])}
+        limits = ((margins, 1.0), (exposures, self.policy.max_gross), ({item.name: exposures[item.name]}, account.policy.max_exposure))
+        return all(math.fsum(needed.values()) <= limit * left * (1 + _ROUNDING) for needed, limit in limits)
+
+    def finish(self) -> None:
+        self.place(self.end_ns + 1)
+        for item, orders in self.orders:
+            if item.inputs.partition_end_ns == self.end_ns:
+                orders.finish(item.account, item.price, self.end_ns)
 
     def equity(self) -> float:
         profits = [item.account.value(item.price) - self.initial for item in self.items.values()]
@@ -141,10 +152,10 @@ class _Book:
             item.account.outside = total - profit
         return self.initial + total
 
-    def quoted(self, currency: str) -> list[_Instrument]:
+    def quoted(self, currency: str) -> list[Instrument]:
         return [item for item in self.items.values() if item.product.quote_currency == currency]
 
-    def observe(self, time_ns: int, rows: _Rows) -> None:
+    def observe(self, time_ns: int, rows: Rows) -> None:
         for item, group in rows:
             quote = item.product.quote_currency
             prices = [observed_price(item.plan, event) for event in group if event.kind == 'observation']
@@ -152,32 +163,35 @@ class _Book:
                 for held in self.quoted(quote):
                     held.account.rate = prices[-1]
         for item, group in rows:
-            with _at(item.name, time_ns):
+            with named(item.name, time_ns):
                 item.active, item.price, seen = observe(item.account, item.plan, item.adapter, item.active, item.previous_ns, item.price, time_ns, group)
             item.previous_ns, item.seen = time_ns, seen or item.seen
 
-    def require_prices(self, item: _Instrument, time_ns: int) -> None:
+    def require_prices(self, item: Instrument, time_ns: int, *, now: bool = True) -> None:
         parts = [item]
         if item.name in self.policy.against:
             leg = self.items[self.policy.against[item.name]]
-            if not leg.priced(time_ns):
-                raise ValueError(f'{item.name} at {time_ns}: {leg.name} has no price at this moment, so the leg cannot trade')
+            if not (leg.priced(time_ns) if now else leg.seen):
+                raise ValueError(f'{item.name} at {time_ns}: {leg.name} has no price {"at this moment" if now else "yet"}, so the leg cannot trade')
             parts.append(leg)
         for part in parts:
             quote = part.product.quote_currency
             if quote != self.policy.currency and self.items[self.policy.conversions[quote]].seen is None:
                 raise ValueError(f'{part.name} at {time_ns}: no conversion price has been recorded for {quote} yet')
 
-    def execute(self, item: _Instrument, time_ns: int, quantity: float | None = None) -> None:
+    def execute(self, item: Instrument, time_ns: int, quantity: float | None = None) -> None:
         """Move a position to a quantity, or without one only close it if its target is on the other side."""
         _ = self.equity()
         event = replace(cast(ExecutionEvent, item.seen), time_ns=time_ns)
-        with _at(item.name, time_ns):
+        with named(item.name, time_ns):
             if quantity is None:
                 item.account.close_opposite(item.price, event)
             else:
                 item.account.fill(quantity, item.price, event)
                 item.account.pending = None
+        self.set_leg(item)
+
+    def set_leg(self, item: Instrument) -> None:
         if item.name in self.policy.against:
             leg = self.items[self.policy.against[item.name]]
             item.leg = -item.exposure * leg.account.rate / leg.price
@@ -198,7 +212,7 @@ class _Book:
             for item in quoted:
                 item.converted = item.account.value(item.price)
 
-    def trade(self, due: list[_Instrument], time_ns: int) -> None:
+    def trade(self, due: list[Instrument], time_ns: int) -> None:
         for item in due:
             self.execute(item, time_ns)
         opening = [item for item in due if item.target != 0]
@@ -208,7 +222,7 @@ class _Book:
         for item, quantity in zip(opening, self.sizes(opening, time_ns), strict=True):
             self.execute(item, time_ns, quantity)
 
-    def sizes(self, opening: list[_Instrument], time_ns: int) -> list[float]:
+    def sizes(self, opening: list[Instrument], time_ns: int) -> list[float]:
         # Every position ends at its weight of the equity left after the costs of the whole set.
         equity = after = self.equity()
         for _ in range(_SIZING_ROUNDS):
@@ -219,23 +233,27 @@ class _Book:
             if math.isclose(left, after, rel_tol=1e-15):
                 sizes: list[float] = []
                 for index, item in enumerate(opening):
-                    with _at(item.name, time_ns):
+                    with named(item.name, time_ns):
                         sizes.append(item.account.sized(item.price, item.target, math.fsum((*costs[:index], *costs[index + 1:]))))
                 return sizes
             after = left
         raise ValueError(f'Costs at {time_ns} are too high to size {", ".join(item.name for item in opening)}')
 
+    def leg_values(self, values: Mapping[str, float]) -> dict[str, float]:
+        """What the leg contracts should hold in account currency, with some of the positions at these values."""
+        units = {name: self.items[name].unit for name in self.legs}
+        return {name: math.fsum(-values[item.name] if item.name in values else item.leg * units[name] for item in held) for name, held in self.legs.items()}
+
     def leg_costs(self, values: Mapping[str, float]) -> float:
         total = 0.0
-        for name, held in self.legs.items():
+        for name, wanted in self.leg_values(values).items():
             leg = self.items[name]
-            unit = leg.price / leg.account.rate
-            change, step = math.fsum(-values[item.name] if item.name in values else item.leg * unit for item in held) - leg.exposure, leg.product.quantity_step * unit
+            change, step = wanted - leg.exposure, leg.product.quantity_step * leg.unit
             # Rounding to whole steps can add up to one step to what the contract trades, on either side.
             total += max(sum(leg.costs(change + step)), sum(leg.costs(change - step)))
         return total
 
-    def trade_legs(self, time_ns: int, ordered: list[_Instrument]) -> None:
+    def trade_legs(self, time_ns: int, ordered: list[Instrument]) -> None:
         for name, held in self.legs.items():
             # A leg that was too small to trade waits for the next of these orders, which come with a price for its contract.
             if not any(item in ordered for item in held):
@@ -250,20 +268,26 @@ class _Book:
     def exposures(self) -> dict[str, float]:
         return {item.name: abs(item.exposure) for item in self.items.values() if item.name not in self.legs}
 
-    def margins(self) -> dict[str, float]:
-        return {item.name: abs(item.exposure) * (1.0 if item.product.kind == 'cash_spot' else item.product.initial_margin_fraction) for item in self.items.values()}
+    def margins(self, values: Mapping[str, float]) -> dict[str, float]:
+        """The initial margin of every instrument, with some of them at other values than they have."""
+        return {name: abs(values.get(name, item.exposure)) * (1.0 if item.product.kind == 'cash_spot' else item.product.initial_margin_fraction) for name, item in self.items.items()}
 
-    def check_gross(self, time_ns: int, due: list[_Instrument]) -> None:
+    def needed(self) -> tuple[float, float]:
+        """The gross exposure and the margin of the book. Where orders fill, legs that wait for their trade count at what they will hold, if that is more."""
+        wanted = self.leg_values({}) if self.orders else {}
+        legs = {name: max(abs(value), abs(self.items[name].exposure)) for name, value in wanted.items()}
+        return math.fsum(self.exposures().values()), math.fsum(self.margins(legs).values())
+
+    def check_gross(self, time_ns: int, due: list[Instrument], allowed: float) -> None:
         equity, exposures = self.equity(), self.exposures()
         gross = math.fsum(exposures.values())
         # An order below its minimum size can leave a position above its target. Only that part is excused.
         unfilled = [(item.name, cast(float, item.account.intents[-1]['target'])) for item in due if item.account.intents[-1]['status'] == 'no_fill']
         excess = math.fsum(max(0.0, exposures[name] - abs(target) * equity) for name, target in unfilled)
-        if gross > (self.policy.max_gross * equity + excess) * (1 + _ROUNDING):
+        if gross > max(self.policy.max_gross * equity + excess, allowed) * (1 + _ROUNDING):
             raise ValueError(f'Gross exposure {gross / equity} at {time_ns} is above the limit {self.policy.max_gross}; the largest position is {max(exposures, key=exposures.__getitem__)}')
 
-    def check_margin(self, time_ns: int, allowed: float = 0.0) -> None:
-        equity, margins = self.equity(), self.margins()
+    def check_margin(self, time_ns: int, equity: float, margins: Mapping[str, float], allowed: float) -> None:
         if math.fsum(margins.values()) > max(equity, allowed) * (1 + _ROUNDING):
             raise ValueError(f'The positions at {time_ns} require {math.fsum(margins.values())} {self.policy.currency} and the account has {equity}; {max(margins, key=margins.__getitem__)} requires the most. Spot is paid in full, and a perpetual requires its initial_margin_fraction, which is 1.0 unless its ProductSpec declares the margin of the venue')
 
@@ -275,7 +299,7 @@ class _Book:
             raise ValueError(f'Nonpositive shared equity or maintenance margin breach at {time_ns}: equity={equity}, required={required}; {worst.name} has lost the most')
         return equity
 
-    def record(self, time_ns: int, rows: _Rows, equity: float) -> None:
+    def record(self, time_ns: int, rows: Rows, equity: float) -> None:
         before = cast(float, self.path[-1]['equity']) if self.path else self.initial
         self.path.append({'time_ns': time_ns, 'equity': equity, 'gross_exposure': math.fsum(self.exposures().values()) / equity})
         for item, group in rows:
@@ -285,7 +309,7 @@ class _Book:
             item.returns.append((value - item.recorded) / (item.shared if item.returns else before))
             item.recorded, item.shared = value, equity
 
-    def ledger(self, item: _Instrument) -> TradeLedger:
+    def ledger(self, item: Instrument) -> TradeLedger:
         ledger = trade_ledger(item.account, self.initial, item.plan.binding)
         paid = [row for row in self.conversions if self.policy.conversions[str(row['currency'])] == item.name]
         fees, slippage = (math.fsum(cast(float, row[name]) for row in paid) for name in ('fee', 'slippage'))
@@ -312,8 +336,6 @@ def _validate(instruments: Mapping[str, tuple[TradeInputs, TradePolicy]], policy
             raise ValueError(f'{name} ends before the account, which needs its price')
     for name, (inputs, trade) in instruments.items():
         refused = [setting for setting in EXIT_SETTINGS if getattr(trade, setting) is not None]
-        if inputs.orders is not None:
-            refused.append('orders')
         if refused:
             raise ValueError(f'{name}: a shared account does not run {", ".join(refused)}')
         quote = trade.product.quote_currency
@@ -321,43 +343,26 @@ def _validate(instruments: Mapping[str, tuple[TradeInputs, TradePolicy]], policy
             continue
         if quote not in policy.conversions:
             raise ValueError(f'{name} is quoted in {quote}, which has no conversion price')
-        if trade.product.kind == 'cash_spot' and inputs.signals.height:
+        if trade.product.kind == 'cash_spot' and (inputs.signals.height or inputs.orders is not None):
             raise ValueError(f'{name}: spot must be quoted in the account currency')
     for name, leg in policy.against.items():
         inputs, trade = instruments[leg]
-        if trade.product.kind != 'linear_perpetual' or inputs.signals.height or leg in policy.against:
-            raise ValueError(f'{leg} carries the leg of {name}, so it must be a linear perpetual without targets or a leg of its own')
+        if trade.product.kind != 'linear_perpetual' or inputs.signals.height or inputs.orders is not None or leg in policy.against:
+            raise ValueError(f'{leg} carries the leg of {name}, so it must be a linear perpetual without targets, orders or a leg of its own')
         if inputs.partition_end_ns < instruments[name][0].partition_end_ns:
             raise ValueError(f'{leg} carries the leg of {name}, so it must not end before it')
 
 
-def _open(name: str, inputs: TradeInputs, policy: TradePolicy) -> _Instrument:
-    with _at(name, inputs.partition_start_ns):
-        plan, adapter = event_plan(inputs, policy), funding_source(inputs, policy)
-    initial = inputs.initial_equity
-    targets = {str(row['row_id']): cast(object, row['target']) for row in inputs.signals.iter_rows(named=True)}
-    return _Instrument(name, inputs, plan, adapter, Account(policy, initial, plan.binding[:16], pooled=True), targets, inputs.partition_start_ns, initial, initial)
-
-
-def _moments(items: list[_Instrument]) -> Iterator[tuple[int, _Rows]]:
-    def clock(index: int) -> Iterator[tuple[int, int, tuple[ExecutionEvent, ...]]]:
-        item = items[index]
-        for batch in clock_batches(item.plan, item.account.policy, item.inputs.partition_start_ns, item.inputs.partition_end_ns):
-            time_ns, group = cast(tuple[int, tuple[ExecutionEvent, ...]], batch)
-            yield time_ns, index, group
-
-    for time_ns, rows in groupby(heapq.merge(*map(clock, range(len(items)))), key=lambda row: row[0]):
-        yield time_ns, [(items[index], group) for _, index, group in rows]
-
-
 def account_execution(instruments: Mapping[str, tuple[TradeInputs, TradePolicy]], policy: AccountPolicy) -> AccountLedger:
     _validate(instruments, policy)
-    items = {name: _open(name, *pair) for name, pair in instruments.items()}
+    items = {name: open_instrument(name, *pair) for name, pair in instruments.items()}
     initial = next(iter(items.values())).inputs.initial_equity
     legs = {leg: [items[name] for name, contract in policy.against.items() if contract == leg] for leg in policy.against.values()}
-    book = _Book(policy, initial, max(item.inputs.partition_end_ns for item in items.values()), items, legs)
-    for time_ns, rows in _moments(list(items.values())):
+    orders = [(item, item.account.orders) for item in items.values() if item.account.orders is not None]
+    book = _Book(policy, initial, max(item.inputs.partition_end_ns for item in items.values()), items, legs, orders)
+    for time_ns, rows in moments(list(items.values())):
         book.step(time_ns, rows)
+    book.finish()
     equity = pl.DataFrame(book.path, schema={'time_ns': pl.Int64, 'equity': pl.Float64, 'gross_exposure': pl.Float64})
     equity = equity.with_columns((pl.col('equity') / pl.col('equity').shift(1).fill_null(initial) - 1).alias('net_return'))
     conversions = pl.DataFrame(book.conversions, schema={'time_ns': pl.Int64, 'currency': pl.String, 'price': pl.Float64, 'amount': pl.Float64, 'fee': pl.Float64, 'slippage': pl.Float64})

@@ -95,7 +95,7 @@ def _named(order_id: str, time_ns: int) -> Iterator[None]:
 
 
 @dataclass(eq=False)
-class _Order:
+class LimitOrder:
     order_id: str
     side: int
     limit: float
@@ -114,20 +114,25 @@ class OrderBook:
     """The orders of one run, with sizes and the position counted in whole quantity steps."""
 
     waiting: deque[dict[str, object]]
-    resting: list[_Order] = field(default_factory=list[_Order])
+    resting: list[LimitOrder] = field(default_factory=list[LimitOrder])
     # When each part of a lot is due, in what order it was filled, its steps and its order.
     closes: list[tuple[int, int, int, str]] = field(default_factory=list[tuple[int, int, int, str]])
     sequence: Iterator[int] = field(default_factory=count)
     position: int = 0
+    # What the orders may still take from the bar that completed last.
+    left: float = math.inf
 
     @classmethod
     def of(cls, orders: pl.DataFrame) -> OrderBook:
         return cls(deque(_complete(orders).sort('active_at_ns', maintain_order=True).iter_rows(named=True)))
 
+    def starts(self, before_ns: int) -> bool:
+        return bool(self.waiting) and cast(int, self.waiting[0]['active_at_ns']) < before_ns
+
     def place(self, account: OrderAccount, price: float, before_ns: int) -> None:
         """Place the orders that became active before a moment, sized with what was known until then."""
         product, fee = account.policy.product, cast(float, account.policy.maker_fee_bps) / BPS
-        while self.waiting and cast(int, self.waiting[0]['active_at_ns']) < before_ns:
+        while self.starts(before_ns):
             row = self.waiting.popleft()
             order_id, active_ns, limit = cast(str, row['order_id']), cast(int, row['active_at_ns']), cast(float, row['limit_price'])
             side, share = 1 if row['side'] == 'buy' else -1, cast(float | None, row['equity_share'])
@@ -138,36 +143,52 @@ class OrderBook:
                 intent['status'] = 'no_fill'
                 continue
             edge = limit * (1 - side * (cast(float, row['trade_through_bps']) / BPS + _ROUNDING))
-            self.resting.append(_Order(order_id, side, limit, edge, active_ns, cast(int, row['expires_at_ns']), cast(list[int] | None, row['close_after_ns']) or [], intent, size))
+            self.resting.append(LimitOrder(order_id, side, limit, edge, active_ns, cast(int, row['expires_at_ns']), cast(list[int] | None, row['close_after_ns']) or [], intent, size))
 
     def match(self, account: OrderAccount, bar: Mapping[str, object], event: ExecutionEvent) -> None:
-        """Fill the orders a completed bar traded through, then expire those whose time is over."""
+        """Fill the orders a completed bar traded through."""
+        for _, order in self.reach(account, bar, event):
+            if steps := self.steps(order):
+                self.fill(account, order, steps, event)
+
+    def reach(self, account: OrderAccount, bar: Mapping[str, object], event: ExecutionEvent) -> list[tuple[float, LimitOrder]]:
+        """Find the orders a completed bar traded through, the nearest to its open first, and expire those whose time is over."""
         end_ns = cast(int, bar['end_ns'])
         # A price recorded at one moment counts as the last nanosecond before it: too early for an order that becomes active then.
         start_ns = min(cast(int, bar['start_ns']), end_ns - 1)
         opening, high, low = (cast(float, bar[name]) for name in ('open', 'high', 'low'))
-        reached: list[_Order] = []
-        for order in self.resting:
+        reached: list[LimitOrder] = []
+        resting = [order for order in self.resting if order.filled < order.size]
+        for order in resting:
             beyond = low < order.edge if order.side > 0 else high > order.edge
             if beyond and end_ns > order.active_ns and start_ns < order.expires_ns:
                 if start_ns < order.active_ns or end_ns > order.expires_ns:
                     raise ValueError(f'Order {order.order_id} at {event.time_ns}: the bar from {start_ns} to {end_ns} traded through it but lies only partly inside its life, so finer execution evidence is required')
                 reached.append(order)
         share, step = account.policy.max_volume_share, account.policy.product.quantity_step
-        left = math.inf if share is None else _steps(share * cast(float, bar['volume']), step)
-        for order in sorted(reached, key=lambda order: order.side * (opening - order.limit)):
-            steps = int(min(order.size - order.filled, left))
-            if steps:
-                left -= steps
-                self._fill(account, order, steps, event)
-        for order in self.resting:
+        self.left = math.inf if share is None else _steps(share * cast(float, bar['volume']), step)
+        for order in resting:
+            # What it still fills in this bar, its last one, replaces this state.
             if end_ns >= order.expires_ns and order.filled == 0:
                 order.intent['status'] = 'expired'
-        self.resting = [order for order in self.resting if order.filled < order.size and end_ns < order.expires_ns]
+        self.resting = [order for order in resting if end_ns < order.expires_ns]
+        return [(order.side * (opening - order.limit) / opening, order) for order in sorted(reached, key=lambda order: order.side * (opening - order.limit))]
+
+    def steps(self, order: LimitOrder) -> int:
+        return int(min(order.size - order.filled, self.left))
+
+    def refuse(self, order: LimitOrder) -> None:
+        """Let nothing more of an order fill. What it has filled stays."""
+        order.size = order.filled
+        if order.filled == 0:
+            order.intent['status'] = 'refused'
+
+    def due(self, time_ns: int) -> bool:
+        return bool(self.closes) and self.closes[0][0] <= time_ns
 
     def close(self, account: OrderAccount, price: float, event: ExecutionEvent) -> None:
         """Run the scheduled closes that are due, at the last recorded price."""
-        while self.closes and self.closes[0][0] <= event.time_ns:
+        while self.due(event.time_ns):
             due_ns, _, steps, order_id = heapq.heappop(self.closes)
             quantity = steps * account.policy.product.quantity_step
             intent = _intent(account, 'scheduled_close', order_id, due_ns, quantity, None)
@@ -177,12 +198,13 @@ class OrderBook:
     def finish(self, account: OrderAccount, price: float, end_ns: int) -> None:
         """Note what the run ends too early for: orders just placed, and closes that no price came after."""
         self.place(account, price, end_ns + 1)
-        while self.closes and self.closes[0][0] <= end_ns:
+        while self.due(end_ns):
             due_ns, _, steps, order_id = heapq.heappop(self.closes)
             _ = _intent(account, 'scheduled_close', order_id, due_ns, steps * account.policy.product.quantity_step, None)
 
-    def _fill(self, account: OrderAccount, order: _Order, steps: int, event: ExecutionEvent) -> None:
+    def fill(self, account: OrderAccount, order: LimitOrder, steps: int, event: ExecutionEvent) -> None:
         self._trade(account, order.intent, order.side * steps, order.limit, event)
+        self.left -= steps
         before, order.filled = order.filled, order.filled + steps
         order.intent['filled_quantity'] = order.side * order.filled * account.policy.product.quantity_step
         order.intent['status'] = 'filled' if order.filled == order.size else 'partly_filled'

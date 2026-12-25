@@ -2924,7 +2924,7 @@
         "matching Limen wheel and recorded input bundle",
         "data, stats and boosting extras for the complete project"
       ],
-      "recorded_window": "hourly: first 168 rows; recorded January 1\u20138 2024 funding; resting bids: the hours of 5 August 2024",
+      "recorded_window": "hourly: first 168 rows; recorded January 1\u20138 2024 funding; resting and shared bids: the hours of 5 August 2024",
       "test": "docs/examples/tests/test_research_examples.py::test_complete_research_scenario",
       "assertions": "Nonempty native ledger; equity/cost reconciliation; each funding payment matches recorded rate, mark and signed quantity. Shared account: instrument profits sum to its equity; the position has the size its weight declares at the recorded price, and its leg the opposite size. Resting bids: a bid fills at its limit exactly when the recorded low of its hour is more than the declared distance below it; lots close in thirds at recorded prices.",
       "extra_tests": [

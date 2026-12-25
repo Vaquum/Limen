@@ -351,6 +351,13 @@ def test_a_delisting_stops_the_run_only_if_the_legs_it_leaves_need_more_margin()
         account_execution(*account({'A': {0: -0.9}, 'D': {0: 0.9}}, max_gross=2.0, options={'BTC': {'margin': 0.9}}))
 
 
+def test_a_leg_that_had_waited_stops_the_run_if_it_needs_more_margin_than_there_is():
+    # At hour 0 the leg is too small to trade. At hour 25 only the second order is. D is dearer in USDT by then, so its leg trades, but worth less BTC than the leg that waited.
+    options = {'D': {'min_notional': 1000.0}, 'BTC': {'min_notional': 0.61 * price('BTC', 0)}}
+    with pytest.raises(ValueError, match=f'The positions at {START + 25 * HOUR} require 1.14.* BTC and the account has 1.00.*'):
+        account_execution(*account({'D': {0: 0.6, 25: 0.58}}, margin=1.0, options=options))
+
+
 def test_orders_do_not_hide_a_breach_of_the_maintenance_margin():
     def run(closing):
         return account_execution(*account({'A': {0: -1.0, **closing}, 'B': {0: 1.0, **closing}}, max_gross=2.0, margin=0.4, maintenance=0.35))

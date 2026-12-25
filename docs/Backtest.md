@@ -49,7 +49,8 @@ def execution(data_dir, output):
         getattr(funded, name).write_parquet(output / ('funded-' + name + '.parquet'))
     context = {'observations': observations.to_dicts(), 'partition': [start, end], 'contract': export_trade_contract(policy, inputs)}
     funded_context = context | {'contract': export_trade_contract(funded_policy, funded_inputs)}
-    return {'metrics': dict(ledger.metrics), 'contract_digest': ledger.contract_digest, 'fills': ledger.fills.to_dicts(), 'ledger_excerpt': ledger.fills.head(8).to_dicts(), 'episodes': ledger.episodes.to_dicts(), 'context': context, 'initial_equity': 10000, 'fee_bps': 7, 'slip_bps': 3, 'source_interval_seconds': 3600, 'funded': {'metrics': dict(funded.metrics), 'contract_digest': funded.contract_digest, 'payments': funded.funding.to_dicts(), 'fills': funded.fills.to_dicts(), 'context': funded_context, 'recorded_events': history.height, 'input_sha256': HASHES[FUNDING]}, 'shared_account': shared_account(inputs, funded_inputs, funding, output), 'resting_bids': resting_bids(hourly(data_dir, None), output)}
+    bids, day = resting_bids(hourly(data_dir, None), output)
+    return {'metrics': dict(ledger.metrics), 'contract_digest': ledger.contract_digest, 'fills': ledger.fills.to_dicts(), 'ledger_excerpt': ledger.fills.head(8).to_dicts(), 'episodes': ledger.episodes.to_dicts(), 'context': context, 'initial_equity': 10000, 'fee_bps': 7, 'slip_bps': 3, 'source_interval_seconds': 3600, 'funded': {'metrics': dict(funded.metrics), 'contract_digest': funded.contract_digest, 'payments': funded.funding.to_dicts(), 'fills': funded.fills.to_dicts(), 'context': funded_context, 'recorded_events': history.height, 'input_sha256': HASHES[FUNDING]}, 'shared_account': shared_account(inputs, funded_inputs, funding, output), 'resting_bids': bids, 'shared_bids': shared_bids(day, output)}
 ```
 
 ### Compiled Research
@@ -612,7 +613,7 @@ for the recorded-data measurement contract and command.
 
 ## Several instruments from one shared balance
 
-`trade_execution` gives one instrument a balance of its own. `account_execution` trades several instruments from one balance, so the size of each order depends on what all of them have earned, lost and paid. Each instrument keeps the `TradeInputs` and `TradePolicy` that `trade_execution` takes, and an `AccountPolicy` declares what they share. The caller chooses the weights and calls it from Python; a Manifest does not run it.
+`trade_execution` gives one instrument a balance of its own. `account_execution` trades several instruments from one balance, so the size of each order depends on what all of them have earned, lost and paid. Each instrument keeps the `TradeInputs` and `TradePolicy` that `trade_execution` takes, and an `AccountPolicy` declares what they share. The caller chooses the weights, or [orders that rest](#bids-that-share-one-balance), and calls it from Python; a Manifest does not run it.
 
 <!-- reference: backtest-accountpolicy source=limen/backtest/account_execution.py region=signature:AccountPolicy role=signature -->
 ```python
@@ -673,13 +674,13 @@ A book of coins held against BTC and counted in BTC differs in its policy: `Acco
 |---|---|
 | Balance | `initial_equity` is the one shared balance, in the account currency. Every instrument declares the same number. |
 | Weights | A target is a signed fraction of shared equity, from `-1` to `1`. Only a changed target trades, as in `trade_execution`: a repeated weight holds the position, so a fixed 50/50 book never rebalances. |
-| Sizing | Orders whose prices arrive at the same moment are sized together. Each position ends at its weight of the equity left after the costs of the whole set, legs included. Every other instrument counts at its last recorded price, with the funding booked by then. |
-| `against` | Names the contract that carries the leg of a position. An order sets the leg to the opposite value at the prices of that moment, also when the position is too close to its target to trade, and closing the position closes it. Legs in one contract are netted into one order, and both sides book their own funding. A net order below the contract's minimum size waits for the next order of a position held against it. A leg contract is a linear perpetual without targets of its own, so settings that only targets use, such as `execution_lag_seconds`, have no effect on it. To hold a position in that contract as well, supply it a second time under another name; that position trades and pays its costs apart from the legs, and counts towards `max_gross`. |
-| `conversions` | Names the instrument whose last recorded price converts a currency into the account currency: its base is the account currency, its quote the other one. When orders come due, open profit in that currency first moves into the balance and entry prices reset to the market, also if every order is too small to trade. The net amount pays the fee and slippage of that instrument, booked in its ledger. Spot must be quoted in the account currency. |
+| Sizing | Orders whose prices arrive at the same moment are sized together. Each position ends at its weight of the equity left after the costs of the whole set, legs included and for each leg contract with one `quantity_step` more than it has to trade. Every other instrument counts at its last recorded price, with the funding booked by then. |
+| `against` | Names the contract that carries the leg of a position. An order sets the leg to the opposite value at the prices of that moment, also when the position is too close to its target to trade, and closing the position closes it. Legs in one contract are netted into one order, and both sides book their own funding. A net order below the contract's minimum size waits for the next order of a position held against it. A leg contract is a linear perpetual without targets or orders of its own, so settings that only targets use, such as `execution_lag_seconds`, have no effect on it. To hold a position in that contract as well, supply it a second time under another name; that position trades and pays its costs apart from the legs, and counts towards `max_gross`. |
+| `conversions` | Names the instrument whose last recorded price converts a currency into the account currency: its base is the account currency, its quote the other one. When orders come due, everything earned, lost and paid in that currency since the last conversion first moves into the balance and entry prices reset to the market, also if every order is too small to trade. The net amount pays the fee and slippage of that instrument, booked in its ledger. Spot must be quoted in the account currency. |
 | `max_gross` | Limits the absolute values of all positions added up, without legs, as a fraction of shared equity. It is checked after every set of orders that fills a position. What a position keeps above its target because its order at that moment was below its minimum size does not count. Price moves can carry the book above the limit between orders, also when a delisting closes a position; `gross_exposure` shows that and nothing is traded to correct it. |
 | Margin | Spot is paid in full and a perpetual requires its `initial_margin_fraction`, legs included, all from shared equity. This is checked after every set of orders that fills a position. Every position counts in full here, also what an order below its minimum size leaves above its target. A book in spot or at a fraction of `1.0` therefore needs weights that keep one minimum order per position in cash, and more if a repeated weight holds a position while its price rises. When only legs trade, as after a delisting, the run stops only if more is required than the equity and than before that moment. The fraction defaults to `1.0`, so a book held against another contract declares the margin of its venue. The maintenance margin of all positions together, each at its `maintenance_margin_fraction`, is checked at every moment, before orders trade and after. |
 | End of trading | An instrument whose `partition_end_ns` comes before the end of the account closes at its last recorded price, with costs and the exit reason `delisted`. Missing rows never imply an end. |
-| Refused | Barriers, timers, holding limits, exit rules and [resting limit orders](#resting-limit-orders). |
+| Refused | Barriers, timers, holding limits and exit rules. |
 
 `equity` has one row per moment at which something happened, with `time_ns`, `equity`, `gross_exposure` and `net_return`. In `ledgers`, prices stay in the quote currency of the instrument and money is in the account currency. A ledger's `equity` is the starting balance plus the instrument's own profit, and its `net_return` is the change in that profit since its previous row, divided by the shared equity at that row. Its first row uses the shared equity just before it. `conversions` lists every conversion with its price, amount and cost.
 
@@ -687,7 +688,7 @@ A breached limit, a missing price or an exhausted balance stops the run with an 
 
 ## Resting limit orders
 
-A target trades at the next recorded price. A resting limit order waits at a price of its own and fills only when the market trades through it. `TradeInputs.orders` takes a table of such orders for one instrument, and `trade_execution` decides from the recorded bars which of them fill, when, and how much. The caller chooses prices and sizes and calls it from Python; a Manifest does not take orders.
+A target trades at the next recorded price. A resting limit order waits at a price of its own and fills only when the market trades through it. `TradeInputs.orders` takes a table of such orders for one instrument, and `trade_execution` decides from the recorded bars which of them fill, when, and how much. In a [shared account](#bids-that-share-one-balance) every instrument can have such a table. The caller chooses prices and sizes and calls it from Python; a Manifest does not take orders.
 
 | Column | Type | Meaning |
 |---|---|---|
@@ -718,7 +719,8 @@ def resting_bids(bars, output):
     no_targets = pl.DataFrame(schema={'row_id': pl.String, 'available_at_ns': pl.Int64, 'target': pl.Float64})
     source = source_binding(observations, 'spot_1h_20240101_20241231.parquet', start, end, hour, 'recorded hourly prices')
     policy = TradePolicy(ProductSpec('linear_perpetual', 'BTCUSDT', 'BTC', 'USDT', 0.001, 5), fee_bps=5, slip_bps=5, maker_fee_bps=2)
-    ledger = trade_execution(TradeInputs(100000, start, end, no_targets, observations, None, (source,), orders), policy)
+    day = TradeInputs(100000, start, end, no_targets, observations, None, (source,), orders)
+    ledger = trade_execution(day, policy)
     ledger.intents.write_parquet(output / 'order-intents.parquet')
     ledger.fills.write_parquet(output / 'order-fills.parquet')
     # Every fill belongs to an order through its intent, so the cash of its fills is the profit of a closed lot.
@@ -726,7 +728,7 @@ def resting_bids(bars, output):
     profits = ledger.fills.join(ledger.intents.select('intent_id', 'order_id'), on='intent_id').group_by('order_id').agg(cash.sum().alias('profit'))
     bids = ledger.intents.filter(pl.col('reason') == 'order').join(profits, on='order_id', how='left').sort('limit_price', descending=True)
     return {'contract_digest': ledger.contract_digest, 'metrics': dict(ledger.metrics),
-            'bids': bids.select('order_id', 'quantity', 'filled_quantity', 'status', pl.col('profit').fill_null(0)).to_dicts()}
+            'bids': bids.select('order_id', 'quantity', 'filled_quantity', 'status', pl.col('profit').fill_null(0)).to_dicts()}, day
 ```
 
 The market fell through three of the bids within that hour, and the other three expired. Each lot has its own profit, after fees and slippage:
@@ -737,23 +739,79 @@ The market fell through three of the bids within that hour, and the other three 
 |---|---|
 | Fill | A buy fills when the low of a bar is more than `trade_through_bps` below its limit, a sell when the high is more than that above it. A touch never fills, also at `0`. A missing bar fills nothing; `max_price_gap_seconds` refuses gaps. |
 | Price | The limit, also when the bar opens beyond it, as for a take-profit. An order whose limit the market has already passed when it becomes active follows the same rules: it waits for a bar that trades far enough beyond its limit, fills at the limit, and never turns into a market order. |
-| Life | Only bars that lie wholly between `active_at_ns` and `expires_at_ns` can fill an order. If a bar that lies partly outside would have filled it, the run stops, because the recorded high and low may come from the wrong side of that moment. Finer observations answer the question. A price recorded at a single moment can fill an order that became active before that moment and expires then or later. |
+| Life | Only bars that lie wholly between `active_at_ns` and `expires_at_ns` can fill an order. If a bar that lies partly outside traded through it, the run stops, because the recorded high and low may come from the wrong side of that moment. Finer observations answer the question. A price recorded at a single moment can fill an order that became active before that moment and expires then or later. |
 | Clock | A fill is booked when its bar completes. Funding due at that moment is paid on the position before it. |
-| Size | Fixed when the order becomes active, from what was known by then, and rounded down to `quantity_step`. An `equity_share` is a share of the equity at the last recorded price, with the funding booked by then, after the order's own fee. Orders reserve nothing for each other. A size of less than one step or below `min_notional` gives `no_fill`. |
+| Size | Fixed when the order becomes active, from what was known by then, and rounded down to `quantity_step`. An `equity_share` is a share of the equity at the last recorded price, with the funding booked by then, after the order's own fee. Orders reserve nothing for each other. A size of less than one step, or below `min_notional` at the limit, gives `no_fill`. |
 | Costs | A limit fill pays `maker_fee_bps`, which a run with orders must declare, and no slippage. A scheduled close pays `fee_bps` and `slip_bps`. |
-| Volume | `max_volume_share` limits what all orders together take from one bar, as a share of its recorded `volume` in the base currency. The best price goes first: the highest bid, the lowest offer, and between a bid and an offer the one nearer to the open. What is left of an order keeps resting until it expires. Unset, an order fills in full. |
-| Closes | A wait counts from the moment the fill is booked, and its part trades at the first recorded price from then on, as a changed target does; `0` is the end of the same bar. The parts of an order are equal to within one `quantity_step`, also when it fills in pieces: its steps are dealt out from the last wait to the first, over and over. They need no minimum size. A part that comes due after the last recorded price stays open. |
-| Position | All orders of a run share one position. An offer that fills reduces it, and does not cancel the scheduled closes of an earlier bid. A sale of more spot than the account holds stops the run, as does a fill that takes the position above `max_exposure`, valued at the fill price; the error names the order and the time. |
-| Refused | Targets, so `signals` is an empty table, and the settings that only targets use: `prediction_mode`, `notional_rate`, `signal_change_bps`, `flat_threshold`, `execution_lag_seconds`, barriers, timers, holding limits and exit rules. A [shared account](#several-instruments-from-one-shared-balance) and a [cost comparison](#recorded-execution-price-costs) refuse orders. A run without orders refuses `maker_fee_bps` and `max_volume_share`. |
+| Volume | `max_volume_share` limits what all orders together take from one bar, as a share of its recorded `volume` in the base currency. The best price goes first: the highest bid, the lowest offer, and between a bid and an offer the one nearer to the open. Of two equal ones, the order that became active first goes first. What is left of an order keeps resting until it expires. Unset, an order fills in full. |
+| Closes | A wait counts from the moment the fill is booked, and its part trades at the first recorded price from then on, as a changed target does; `0` is the end of the same bar. The parts of an order are equal to within one `quantity_step`, also when it fills in pieces: its steps are dealt out from the last wait in the list to the first, over and over. They need no minimum size. Parts that trade at the same moment do so in the order in which they were due. A part that comes due after the last recorded price stays open. |
+| Position | All orders of a run share one position. An offer that fills reduces it, and does not cancel the scheduled closes of an earlier bid. A sale of more spot than the account holds stops the run, as does a fill that takes the position above `max_exposure`, valued at the limit or, for a scheduled close, at the recorded price; the error names the order and the time. |
+| Refused | Targets, so `signals` is an empty table, and the settings that only targets use: `prediction_mode`, `notional_rate`, `signal_change_bps`, `flat_threshold`, `execution_lag_seconds`, barriers, timers, holding limits and exit rules. A [cost comparison](#recorded-execution-price-costs) refuses orders. A run without orders refuses `maker_fee_bps` and `max_volume_share`. |
 
-`intents` has a row for every order and every scheduled close that came due, with `order_id`, `order_type`, `limit_price`, and the signed `quantity` and `filled_quantity`. An order ends as `filled`, `partly_filled`, `expired` or `no_fill`. It stays `pending` if the run ends before a bar completes at or after its expiry, and so does a close that came due after the last recorded price. `fills` carries `order_type` and `limit_price`. An episode runs from flat to flat, so one completed trade can cover several lots. `avg_absolute_exposure` averages every state of the run. A run without orders keeps its ledger, columns and digest.
+`intents` has a row for every order and every scheduled close that came due, with `order_id`, `order_type`, `limit_price`, and the signed `quantity` and `filled_quantity`. An order ends as `filled`, `partly_filled`, `expired` or `no_fill`, and in a shared account also as `refused`. An order without a fill stays `pending` if the run ends before a bar completes at or after its expiry, and so does a close that came due after the last recorded price. `fills` carries `order_type` and `limit_price`. An episode runs from flat to flat, so one completed trade can cover several lots. `avg_absolute_exposure` averages every state of the run. A run without orders keeps its ledger, columns and digest.
+
+### Bids that share one balance
+
+[`account_execution`](#several-instruments-from-one-shared-balance) takes orders for its instruments in place of targets. When the market falls, the bids under all of them tend to fill together, and one balance may not carry them all. The account refuses the ones it cannot carry, and the run goes on.
+
+Here the spot market and the perpetual each get three of the six bids, now for 30% of the balance. Both trade at the same recorded prices.
+
+<!-- example: backtest-shared-bids source=docs/examples/python-research/order_cases.py region=shared_bids scenario=execution interface=python role=executed -->
+```python
+def shared_bids(day, output):
+    hour = 3600 * 1_000_000_000
+    # Three of the six bids, now for 30% of the balance and closed in one piece after 6 hours.
+    orders = day.orders.head(3).with_columns(pl.lit(0.3).alias('equity_share'), pl.lit([6 * hour], pl.List(pl.Int64)).alias('close_after_ns'))
+    products = {'spot': ProductSpec('cash_spot', 'BTCUSDT', 'BTC', 'USDT', 0.001, 5), 'perpetual': ProductSpec('linear_perpetual', 'BTCUSDT', 'BTC', 'USDT', 0.001, 5)}
+    instruments = {name: (replace(day, orders=orders), TradePolicy(product, fee_bps=5, slip_bps=5, maker_fee_bps=2)) for name, product in products.items()}
+    account = account_execution(instruments, AccountPolicy('USDT'))
+    account.equity.write_parquet(output / 'shared-bids-equity.parquet')
+    intents = pl.concat([ledger.intents.select(pl.lit(name).alias('market'), pl.all()) for name, ledger in account.ledgers.items()])
+    bids = intents.filter(pl.col('reason') == 'order').select('market', 'order_id', 'quantity', 'filled_quantity', 'status')
+    return {'contract_digest': account.contract_digest, 'metrics': dict(account.metrics), 'bids': bids.to_dicts(),
+            'fills': {name: ledger.fills.to_dicts() for name, ledger in account.ledgers.items()}}
+```
+
+The market fell through all six bids within that hour. The balance carries three of them:
+
+<!-- result: backtest-shared-bids-outcome interface=python scenario=execution fields=shared_bids.bids[].market,shared_bids.bids[].order_id,shared_bids.bids[].quantity,shared_bids.bids[].filled_quantity,shared_bids.bids[].status -->
+
+The bids at 55,000 are the nearest to the open, so they come first, and of two equal ones the market supplied first. After the third fill 90% of the balance is in use, and none of the other bids fits in the rest.
+
+Orders follow the rules above, and their positions the rules of the shared account. This is what the two add to each other:
+
+| Subject | Rule |
+|---|---|
+| Which goes first | The orders that the completed bars traded through form one line across all instruments. The nearest goes first, by the distance from the open of its bar to its limit as a share of that open. A limit that the bar opened beyond counts as a negative distance. Orders up to 1e-12 farther away than the nearest one left count as equally near, and then the instrument supplied first goes first. Orders of one instrument keep the sequence they have on their own. |
+| What must fit | An order fills if three limits hold after it. All positions and legs have the margin they require within shared equity, with spot paid in full. All positions without legs are within `max_gross`. The position itself is within its `max_exposure`. It is valued at the limit of the order and everything else at its last recorded price, which for a bar that just completed is its close. The fee of the fill and the costs of the legs come off the equity first. |
+| Legs that must fit | A leg trades only at the end of the moment, but this check counts each leg contract at the net value its positions ask for by now. It charges the contract's fee and slippage on what it then has to trade and on one `quantity_step` more. |
+| `refused` | An order that does not fit fills nothing, takes none of the bar's volume and stops resting. The next one in line is still checked, so a smaller order can fill. If an earlier bar had filled part of the order, that part stays and the order ends as `partly_filled`. |
+| Smaller positions | An order that only makes a position smaller always fills, but the leg it frees may have offset the leg of another position. The run stops if the margin is then more than the equity and more than before. |
+| Scheduled closes | A scheduled close is never refused. If an offer has sold the lot before, the close opens the other side, and the run stops if that breaks a limit. |
+| Size | An `equity_share` is a share of shared equity, with every instrument at its last recorded price. |
+| Legs and conversions | Every fill and every scheduled close sets the leg to the opposite value of the whole position at the end of the moment, as a due target does, and the run stops if the contract has no price at that moment. A position that opened inside a bar therefore has no leg until that bar ends. Other currencies are converted then as well. |
+| End of trading | The orders of the last bar still fill, and then the position closes as `delisted`. Its scheduled closes are dropped, and orders that still rest without a fill stay `pending`. |
+| Refused | Targets and orders for one instrument under the same name. Supply it a second time under another name to have both. |
+
+An account in which any instrument has orders goes through each moment in this sequence:
+
+1. It places the orders that became active before the moment.
+2. It takes the closing prices of the bars that end now, conversion prices first, and books the funding due on the positions held.
+3. It fills or refuses the orders that these bars traded through. If several bars of one instrument arrive at the same moment, steps 2 and 3 take them one by one.
+4. It takes the opening prices of the bars that begin now and checks the maintenance margin.
+5. It closes the instruments whose trading ends.
+6. It converts other currencies if an order filled, or if a scheduled close or a target is due.
+7. It runs the scheduled closes, and then sizes and fills the due targets.
+8. It trades every leg contract once and checks the limits. After the fill of a target they must hold, as [above](#several-instruments-from-one-shared-balance). Otherwise the run stops only if gross exposure or margin is above its limit and, in money, above what it was after step 4, when each leg contract counts at what it holds or at what its positions ask for, whichever is more.
+
+With targets only, step 2 takes the opening prices as well, so funding in another currency converts at those.
 
 ### What resting orders leave out
 
 - **The queue.** Orders ahead of yours at the same price are unknown. `trade_through_bps` stands in for them: the further the market trades beyond the limit, the surer it is that the whole price level was filled.
 - **Your own effect on the price.** The recorded bars are taken as they were, as though the order had not been there. `max_volume_share` keeps the size credible; it does not move the price.
-- **The path inside a bar.** Which of the high and the low came first is unknown, so nothing that fills in a bar is closed before its end. Equity and margin are checked once at every recorded moment, at the open where one bar ends and the next begins, and a low that would have liquidated the position in between goes unnoticed.
-- **Margin for waiting orders.** Resting orders hold back no balance, and all of them may fill at once.
+- **The path inside a bar.** Which of the high and the low came first is unknown, so nothing that fills in a bar is closed before its end. Equity and margin are checked once at every recorded moment, at the open where one bar ends and the next begins, and a low that would have liquidated the position in between goes unnoticed. In a shared account the equity that must carry a fill is that of the end of the bar. At the low it may have been less, and a venue could have refused more orders.
+- **Margin for waiting orders.** Resting orders hold back no balance, and all of them may fill at once. Most venues accept fewer: [Binance](https://www.binance.com/en/support/faq/4f83b65d83654b5e933f85ef12bf769d), [Bybit](https://bybit-exchange.github.io/docs/v5/account/wallet-balance) and [OKX](https://www.okx.com/help/iv-multi-currency-margin-mode-cross-margin-trading) hold margin from the moment an order is placed. [Hyperliquid](https://hyperliquid.gitbook.io/hyperliquid-docs/hypercore/order-book) checks the margin when an order is placed and again when it is matched. A shared account makes only that second check. `intents` has the sizes, limits and times to add up what a venue would hold.
 - **The venue.** Limits on the number or distance of orders, rejected orders and outages are not represented.
 
 ## Causal entry barriers (research only)
