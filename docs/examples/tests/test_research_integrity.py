@@ -53,6 +53,11 @@ def test_execution_proof_rejects_early_and_substituted_recorded_fills(python_sce
     bid.update(status='filled', filled_quantity=bid['quantity'])
     with pytest.raises(AssertionError, match='differs from the recorded low'):
         verify('python', 'execution', missed, tmp_path, FIXTURES)
+    overdrawn = deepcopy(result)
+    bid = next(row for row in overdrawn['shared_bids']['bids'] if row['status'] == 'refused')
+    bid.update(status='filled', filled_quantity=bid['quantity'])
+    with pytest.raises(AssertionError, match='differs from what the balance carries'):
+        verify('python', 'execution', overdrawn, tmp_path, FIXTURES)
     assert files(tmp_path) == before
 
 

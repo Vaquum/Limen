@@ -32,7 +32,7 @@ These terms apply to the [Python project](examples/python-research/README.md), t
 | benchmark | Outcome analysis of retained research results. Confusion metrics and advisory walk-forward selection reports have different evidence requirements; neither creates statistical acceptance or an independent leaderboard. |
 | backtest | Evaluation under an explicit trading policy. Limen offers a snapshot ledger and an event execution engine; Python callers can supply their own backtester. State the execution assumptions and measured units. |
 | short/flat snapshot | Explicit binary short-return approximation through `short_flat_strategy`; [Backtest](Backtest.md#explicit-shortflat-snapshots) defines fills, costs and exclusions. |
-| shared account | One balance, counted in one currency, from which several instruments trade through `account_execution`; [Backtest](Backtest.md#several-instruments-from-one-shared-balance) defines sizing, legs, conversion and limits. |
+| shared account | One balance, counted in one currency, from which several instruments trade through `account_execution`; [Backtest](Backtest.md#several-instruments-from-one-shared-balance) defines sizing, legs, conversion and limits, and [which orders it can carry](Backtest.md#bids-that-share-one-balance). |
 | resting limit order | A bid or an offer in event execution that waits at its own price until the market trades through it or it expires; [Backtest](Backtest.md#resting-limit-orders) defines fills, sizes and scheduled closes. |
 
 ## Observation and decision boundaries
