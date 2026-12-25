@@ -270,8 +270,9 @@ class _Book:
         return {name: abs(values.get(name, item.exposure)) * (1.0 if item.product.kind == 'cash_spot' else item.product.initial_margin_fraction) for name, item in self.items.items()}
 
     def needed(self) -> tuple[float, float]:
-        """The gross exposure and the margin of the book. Legs that wait for their trade count at what they will hold, if that is more."""
-        legs = {name: max(abs(value), abs(self.items[name].exposure)) for name, value in self.leg_values({}).items()}
+        """The gross exposure and the margin of the book. Where orders fill, legs that wait for their trade count at what they will hold, if that is more."""
+        wanted = self.leg_values({}) if self.orders else {}
+        legs = {name: max(abs(value), abs(self.items[name].exposure)) for name, value in wanted.items()}
         return math.fsum(self.exposures().values()), math.fsum(self.margins(legs).values())
 
     def check_gross(self, time_ns: int, due: list[Instrument], allowed: float) -> None:
