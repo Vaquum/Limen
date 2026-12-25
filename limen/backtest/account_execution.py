@@ -64,12 +64,10 @@ class _Book:
             self.require_prices(item, time_ns)
             item.account.force_exit(time_ns, 'delisted')
             self.execute(item, time_ns, 0.0)
-        for item, group in rows:
-            for event in group:
-                if event.kind == 'signal':
-                    with named(item.name, time_ns):
-                        item.account.accept_signal(item.targets[str(event.source_row_id)], time_ns)
-        due = [item for item, _ in rows if item not in ended and item.priced(time_ns) and item.account.pending is not None and item.account.recorded[0] >= item.account.ready_at_ns]
+        # Where a price was recorded before this moment, what was already due trades before new targets replace it.
+        late = [row for row in rows if row[0].due(time_ns) and row[0].account.recorded[0] < time_ns]
+        self.accept(time_ns, [row for row in rows if row not in late])
+        due = [item for item, _ in rows if item not in ended and item.due(time_ns)]
         scheduled = [(item, orders) for item, orders in self.orders if orders.due(item.account.recorded[0]) and item.priced(time_ns) and item not in ended]
         trading = [*filled, *(item for item, _ in scheduled), *due]
         if trading:
@@ -90,7 +88,15 @@ class _Book:
             self.check_gross(time_ns, due, gross)
             self.check_margin(time_ns, self.equity(), self.margins({}), margin)
             equity = self.solvent(time_ns)
+        self.accept(time_ns, late)
         self.record(time_ns, rows, equity)
+
+    def accept(self, time_ns: int, rows: Rows) -> None:
+        for item, group in rows:
+            for event in group:
+                if event.kind == 'signal':
+                    with named(item.name, time_ns):
+                        item.account.accept_signal(item.targets[str(event.source_row_id)], time_ns)
 
     def place(self, before_ns: int) -> None:
         for item, orders in self.orders:

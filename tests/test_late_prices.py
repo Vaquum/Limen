@@ -71,17 +71,24 @@ def test_a_target_without_a_price_recorded_after_it_stays_pending(engine):
 
 
 @both
-@pytest.mark.parametrize(('late', 'price', 'booked'), [(0, 5, 5), (0.5, 5, 5.5), (1, 6, 7), (2, 8, 10)])
-def test_a_scheduled_close_trades_at_the_first_price_recorded_after_it(engine, late, price, booked):
+@pytest.mark.parametrize(('late', 'price', 'hour', 'booked'), [(0, 'open', 5, 5), (0.5, 'close', 5, 6.5), (1, 'close', 5, 7), (2, 'close', 6, 9)])
+def test_a_scheduled_close_trades_at_the_first_price_recorded_after_it(engine, late, price, hour, booked):
     # The bid fills in the bar from hour 1 to 2, which is booked when that bar is known, and is closed three hours later.
     orders = table({**order(BARS['A']['low'][1] * 1.0001, quantity=0.01, closes=[3], name='bid'), 'active_at_ns': time(1), 'expires_at_ns': time(2)})
     inputs, policy = case({}, opens=late, closes=late, maker_fee_bps=0.0)
     ledger = engine(replace(inputs, orders=orders), policy)
-    due = 2 + late + 3
-    assert ledger.intents['requested_at_ns'].to_list() == [time(1), time(due)]
-    price = opening(price) if late == 0 else BARS['A']['close'][int(np.ceil(due)) - 1]
-    booked = due if late == 0 else np.ceil(due) + late
-    assert fills(ledger)[1:] == [(booked, price)]
+    assert ledger.intents['requested_at_ns'].to_list() == [time(1), time(2 + late + 3)]
+    assert fills(ledger)[1:] == [(booked, BARS['A'][price][hour])]
+
+
+@both
+def test_a_target_that_arrives_with_an_earlier_price_does_not_replace_the_one_it_fills(engine):
+    # Every price is known half an hour late, at the moment of the next target.
+    targets = {hour + 0.5: 0.5 if hour % 2 else 0.25 for hour in range(1, 9)}
+    ledger = engine(*case(targets, points=True, opens=0.5, closes=0.5))
+    assert fills(ledger) == [(hour + 1.5, opening(hour + 1)) for hour in range(1, 9)]
+    assert ledger.intents['requested_at_ns'].to_list() == [time(hour) for hour in targets]
+    assert set(ledger.intents['status']) == {'filled'}
 
 
 @both
@@ -118,6 +125,13 @@ def test_every_decision_trades_at_the_first_known_price_recorded_after_it(engine
             assert fill['time_ns'] == first
             assert fill['reference_price'] in [price for recorded, at, price in prices if recorded == newest and at <= first]
             traded += 1
+        for intent in ledger.intents.filter(pl.col('status') == 'pending').iter_rows(named=True):
+            due = intent['requested_at_ns'] + round(policy.execution_lag_seconds * 1e9)
+            assert not any(recorded >= due and at <= inputs.partition_end_ns for recorded, at, _ in prices)
+        for intent, successor in zip(ledger.intents.iter_rows(named=True), ledger.intents[1:].iter_rows(named=True), strict=False):
+            due = intent['requested_at_ns'] + round(policy.execution_lag_seconds * 1e9)
+            if intent['status'] == 'replaced':
+                assert not any(recorded >= due and (at < successor['requested_at_ns'] or recorded < at == successor['requested_at_ns']) for recorded, at, _ in prices)
     assert traded > 100
 
 

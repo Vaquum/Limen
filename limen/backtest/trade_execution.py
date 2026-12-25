@@ -430,6 +430,9 @@ def _execute_batch(
         for event in group:
             if event.observation_phase == 'close':
                 account.orders.match(account, plan.observations[str(event.source_row_id)], event)
+    if observed is not None and account.recorded[0] < time_ns:
+        # This price was recorded before anything that is decided now, so what was already due trades first.
+        account.reconcile(price, observed)
     declared = any(event.kind in ('signal', 'timer') and not event.event_id.startswith('end:') for event in group)
     if declared and account.episode is not None and policy.max_holding_seconds is not None and time_ns >= cast(int, account.episode['first_fill_ns']) + round(policy.max_holding_seconds * NANOSECONDS):
         account.force_exit(time_ns, 'time_stop')

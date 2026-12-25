@@ -65,6 +65,9 @@ class Instrument:
     def priced(self, time_ns: int) -> bool:
         return self.arrived_ns == time_ns
 
+    def due(self, time_ns: int) -> bool:
+        return self.priced(time_ns) and self.account.pending is not None and self.account.recorded[0] >= self.account.ready_at_ns
+
     def costs(self, change: float) -> tuple[float, float]:
         slip, fee = self.account.policy.slip_bps / BPS, self.account.policy.fee_bps / BPS
         return abs(change) * (1 + math.copysign(slip, change)) * fee, abs(change) * slip
