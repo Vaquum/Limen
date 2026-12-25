@@ -192,7 +192,7 @@ class Account:
                     raise ValueError('Nonzero inventory has no episode')
                 if self.policy.product.kind == 'cash_spot':
                     self.cash -= delta * fill_price / self.rate + fee
-                    if self.cash + self.outside < -math.ulp(before) * 8:
+                    if not self.pooled and self.cash < -math.ulp(before) * 8:
                         raise ValueError('Cash spot fill would require borrowing')
                 else:
                     reducing = self.quantity != 0 and delta * self.quantity < 0
