@@ -105,10 +105,13 @@ class _Book:
         for item, orders, event in [(item, item.account.orders, event) for item, group in rows for event in group if item.account.orders is not None and event.observation_phase == 'close']:
             with named(item.name, time_ns):
                 reached = orders.reach(item.account, item.plan.observations[str(event.source_row_id)], event)
-            # Limits at the same distance count as equal, whatever their rounding errors.
-            line.extend((round(distance, 12), item, orders, order, event) for distance, order in reached)
+            line.extend((distance, item, orders, order, event) for distance, order in reached)
+        # Limits at the same distance count as equal, whatever their rounding errors.
+        nearest, equal = -math.inf, dict[float, float]()
+        for distance in sorted(row[0] for row in line):
+            nearest = equal[distance] = nearest if distance <= nearest + _ROUNDING else distance
         filled: list[Instrument] = []
-        for _, item, orders, order, event in sorted(line, key=lambda row: row[0]):
+        for _, item, orders, order, event in sorted(line, key=lambda row: equal[row[0]]):
             steps = orders.steps(order)
             if steps and self.carries(item, orders.position, order.side * steps, order.limit, time_ns):
                 with named(item.name, time_ns):
