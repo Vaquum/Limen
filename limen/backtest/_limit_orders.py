@@ -183,12 +183,12 @@ class OrderBook:
         if order.filled == 0:
             order.intent['status'] = 'refused'
 
-    def due(self, time_ns: int) -> bool:
+    def due(self, time_ns: float) -> bool:
         return bool(self.closes) and self.closes[0][0] <= time_ns
 
-    def close(self, account: OrderAccount, price: float, event: ExecutionEvent) -> None:
-        """Run the scheduled closes that are due, at the last recorded price."""
-        while self.due(event.time_ns):
+    def close(self, account: OrderAccount, price: float, event: ExecutionEvent, recorded_ns: float) -> None:
+        """Run the scheduled closes that were due when the last price was recorded, at that price."""
+        while self.due(recorded_ns):
             due_ns, _, steps, order_id = heapq.heappop(self.closes)
             quantity = steps * account.policy.product.quantity_step
             intent = _intent(account, 'scheduled_close', order_id, due_ns, quantity, None)
