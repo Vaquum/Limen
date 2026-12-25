@@ -105,16 +105,17 @@ def test_bids_under_two_coins_fill_until_the_balance_is_used_up():
 
 @pytest.mark.parametrize(('kind', 'margin', 'max_gross', 'exposure'), [('margin', 1.0, 10.0, 1.0), ('gross', 0.1, 0.9, 1.0), ('own', 0.1, 10.0, 0.3), ('legs', 0.4, 10.0, 1.0)])
 def test_an_order_fills_up_to_exactly_what_the_account_can_carry(kind, margin, max_gross, exposure):
-    # A is held since hour 0. The bid for B is reached in the hour that ends at 5, when no funding is due.
-    limit, against = reached('B', 4, 0.5), ('A', 'B') if kind == 'legs' else ()
+    # A is held since hour 0. The bid for B is reached in the hour that ends at 6, when no funding is due. The next hour opens below it:
+    # what fitted at the fill then needs more margin than there is, and the run goes on.
+    limit, against = reached('B', 5, 0.5), ('A', 'B') if kind == 'legs' else ()
 
     def run(quantity):
         options = {'B': {'max_exposure': exposure}}
-        return account_execution(*book({'B': [rest(limit, 4, quantity=quantity)]}, {'A': {0: 0.5}}, against=against, max_gross=max_gross, margin=margin, options=options))
+        return account_execution(*book({'B': [rest(limit, 5, quantity=quantity)]}, {'A': {0: 0.5}}, against=against, max_gross=max_gross, margin=margin, options=options))
 
     idle = run(1e-9)
-    held = {name: before(ledger, 5) for name, ledger in idle.ledgers.items()}
-    closes = {name: BARS[name]['close'][4] for name in held}
+    held = {name: before(ledger, 6) for name, ledger in idle.ledgers.items()}
+    closes = {name: BARS[name]['close'][5] for name in held}
     value = {name: abs(state['quantity']) * closes[name] for name, state in held.items()}
     equity = BALANCE + sum(state['cash'] + state['accrued_funding'] - BALANCE + state['quantity'] * (closes[name] - state['basis']) for name, state in held.items())
     # The bid and its leg are worth the same. Its fee, and the fee and slippage of the leg, come off the equity.
@@ -129,6 +130,31 @@ def test_an_order_fills_up_to_exactly_what_the_account_can_carry(kind, margin, m
     assert (states(fits.ledgers['B']), states(tight.ledgers['B'])) == ({'bid': 'filled'}, {'bid': 'refused'})
     assert tight.ledgers['B'].fills.is_empty()
     assert tight.metrics['ending_equity'] == pytest.approx(idle.metrics['ending_equity'], rel=1e-7)
+
+
+def test_a_second_fill_counts_what_the_first_one_did():
+    # Both bids are reached in the hour that ends at 2, the one for A first. Its leg trades only at the end of that hour, but the check for B counts it.
+    first, second, close, leg = reached('A', 1, 0.2), reached('B', 1, 0.5), BARS['A']['close'][1], (1 - SLIP) * TAKER + SLIP
+    size = 0.5 * BALANCE / (first * (1 + 0.5 * MAKER))
+    equity, value = BALANCE + size * (close - first - first * MAKER), size * close
+    largest = (equity - value * (2 * 0.4 + leg)) / (2 * 0.4 + MAKER + leg) / second
+
+    def run(quantity):
+        resting = {'B': [rest(second, 1, quantity=quantity)], 'A': [rest(first, 1, share=0.5)]}
+        return states(account_execution(*book(resting, against=('A', 'B'), margin=0.4)).ledgers['B'])
+
+    assert (run(largest * (1 - 1e-8)), run(largest * (1 + 1e-8))) == ({'bid': 'filled'}, {'bid': 'refused'})
+
+
+def test_a_bid_that_adds_to_a_position_values_all_of_it_at_its_limit():
+    first, second = reached('A', 1, 0.5), reached('A', 4, 0.5)
+    held = 0.5 * BALANCE / (first * (1 + 0.5 * MAKER))
+    largest = (BALANCE + held * (second - first - first * MAKER) - held * second) / (1 + MAKER) / second
+
+    def run(quantity):
+        return states(account_execution(*book({'A': [rest(first, 1, name='first', share=0.5), rest(second, 4, quantity=quantity)]}, margin=1.0)).ledgers['A'])['bid']
+
+    assert (run(largest * (1 - 1e-8)), run(largest * (1 + 1e-8))) == ('filled', 'refused')
 
 
 def test_the_nearest_order_goes_first_and_then_the_instrument_supplied_first():
@@ -173,6 +199,15 @@ def test_an_order_that_makes_a_position_smaller_fills_when_the_account_is_over_i
     resting = {'A': [rest(entry, 1, side='sell', name='short', share=0.99), rest(reached('A', hour, 0.5), hour, name='half', quantity=0.5)], 'B': [rest(reached('B', hour, 0.2), hour, quantity=1e-6)]}
     ledgers = account_execution(*book(resting, margin=1.0, hours=hour + 1)).ledgers
     assert (states(ledgers['A']), states(ledgers['B'])) == ({'short': 'filled', 'half': 'filled'}, {'bid': 'refused'})
+
+
+def test_spot_can_be_sold_when_losses_have_used_up_the_cash():
+    # BTC pays for the spot, and by hour 72 the short in A has lost more than the rest of the balance.
+    resting = {'E': [rest(reached('E', 1, 0.5), 1, share=0.9), rest(reached('E', 72, 0.5, side='sell'), 72, name='sale', side='sell', quantity=0.5)]}
+    result = account_execution(*book(resting, {'A': {0: -0.9}}, currency='BTC', hours=74))
+    held, spot = result.ledgers['E'].states['quantity'].to_list(), result.ledgers['E']
+    assert (states(spot), held[-1]) == ({'bid': 'filled', 'sale': 'filled'}, pytest.approx(max(held) - 0.5))
+    assert result.equity['equity'][-1] < held[-1] * BARS['E']['close'][73]
 
 
 @pytest.mark.parametrize('scheduled', [False, True])
