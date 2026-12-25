@@ -1,7 +1,7 @@
 {
-  "observed_at": "2026-12-25T16:49:37.912594+00:00",
-  "execution_checkout_head": "478717b72a92a6d13ad395f624b8f9e82b1d586c",
-  "package_version": "6.1.0",
+  "observed_at": "2026-12-25T17:47:02.726044+00:00",
+  "execution_checkout_head": "7fe554f9fbd59d38786dc4f5bcb2323c93f20731",
+  "package_version": "6.2.0",
   "package_sources": {
     "__init__.py": "b5a0a6e9f55a7d6d68bb07437839d7162bee116fc1b176886633d95b23acae74",
     "__main__.py": "c42a7f594f2d8539d47cb9986d6fe6be5253e30f35c137309231f984e3f26739",
