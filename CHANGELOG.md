@@ -1999,3 +1999,10 @@ Infer nullable allocation opportunity fields across all observed labels so late 
 - Animate the documentation reader's search and reference panels, respect reduced motion, and return focus to the search button after closing.
 - Move the repository laws to `.github/REPOSITORY-LAW.md`, remove the Dependabot configuration, and patch the `ws` and `semver` releases used by the documentation deployment.
 - Align package, citation, editor schema, templates, and public YAML metadata to 6.1.0, and refresh the separately executed real TabPFN wheel observation.
+
+## [6.2.0] - 2026-12-25
+
+- Add resting orders to `limen.backtest.account_execution`: bids and offers under many instruments fill from one shared balance, the nearest to the open of its bar first. Check the margin of all positions and legs, `max_gross` and `max_exposure` at every fill, and refuse an order that the account cannot carry instead of stopping the run. Give positions from orders their legs, conversions, funding and delistings, and return the state of every order, with `refused` as a new one.
+- Allow spot in a shared account to be sold when losses elsewhere have used up its cash.
+- Document bids that share one balance with an executed example, the sequence of a moment, and what venues hold back for resting orders.
+- Align package, citation, editor schema, templates, and public YAML metadata to 6.2.0, and refresh the separately executed real TabPFN wheel observation.
